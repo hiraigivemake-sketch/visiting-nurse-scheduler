@@ -1,0 +1,1731 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>訪問看護スケジューラー</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 0; background: #F9FAFB; }
+    #root { min-height: 100vh; }
+    /* Scrollbar styling */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 3px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    /* Print styling */
+    @media print {
+      body { background: #fff; }
+      button, a { display: none !important; }
+    }
+  </style>
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useMemo, useEffect, useRef, useCallback } = React;
+
+
+/* ===== Constants ===== */
+const DAYS_JP = ["日","月","火","水","木","金","土"];
+const DOW_LABELS = [{i:1,l:"月"},{i:2,l:"火"},{i:3,l:"水"},{i:4,l:"木"},{i:5,l:"金"},{i:6,l:"土"},{i:0,l:"日"}];
+
+const VISIT_TYPES = [
+  { code:"訪看Ⅰ-2",  label:"訪看Ⅰ-2（看護30分）",  duration:30, role:"nurse" },
+  { code:"訪看Ⅰ-3",  label:"訪看Ⅰ-3（看護60分）",  duration:60, role:"nurse" },
+  { code:"医療看護30", label:"医療看護30（30分）",    duration:30, role:"nurse" },
+  { code:"医療看護45", label:"医療看護45（45分）",    duration:45, role:"nurse" },
+  { code:"医療看護60", label:"医療看護60（60分）",    duration:60, role:"nurse" },
+  { code:"訪看Ⅰ-5",  label:"訪看Ⅰ-5（リハ40分）",  duration:40, role:"therapist" },
+  { code:"医療リハ",   label:"医療リハ（リハ40分）",  duration:40, role:"therapist" },
+];
+
+const SHIFT_TYPES = [
+  { key:"day", label:"日勤",   start:9*60, end:18*60, color:"#DBEAFE" },
+  { key:"am",  label:"午前勤", start:9*60, end:13*60, color:"#FEF3C7" },
+  { key:"pm",  label:"午後勤", start:14*60,end:18*60, color:"#D1FAE5" },
+  { key:"off", label:"休日",   start:0,    end:0,     color:"#FEE2E2" },
+];
+
+/* 5分刻みの時間スロット生成 */
+function genSlots(startH, startM, endH, endM, step) {
+  const r = []; let m = startH * 60 + startM;
+  const e = endH * 60 + endM;
+  while (m <= e) { r.push(mToStr(m)); m += step; }
+  return r;
+}
+const AM_SLOTS = genSlots(9, 0, 11, 30, 5);    // 09:00〜11:30 (5分刻み)
+const PM_SLOTS = genSlots(13, 0, 17, 0, 5);     // 13:00〜17:00 (5分刻み)
+const ALL_TIME_SLOTS = genSlots(8, 0, 18, 0, 5); // 08:00〜18:00 (5分刻み・フル)
+const COLORS = ["#3B82F6","#EF4444","#10B981","#F59E0B","#8B5CF6","#EC4899","#06B6D4","#F97316","#6366F1","#14B8A6","#84CC16","#A855F7"];
+
+const STATION_POS = { lat:35.6895, lng:139.6917, address:"東京都新宿区西新宿2-8-1" }; // default station
+
+/* ===== Sample Data ===== */
+/* Position (役割): manager=管理者(50% visits), staff=スタッフ(100% visits) */
+const POSITION_TYPES = [
+  { key: "staff",   label: "スタッフ",  ratio: 1.0 },
+  { key: "manager", label: "管理者",    ratio: 0.5 },
+];
+
+/* Visit capacity per day by role + position
+   nurse staff: AM 3 + PM 3 = 6件/日
+   nurse manager: AM 1~2 + PM 1~2 = 3件/日 (50%)
+   therapist staff: AM 3 + PM 5 = 8件/日
+   therapist manager: AM 1~2 + PM 2~3 = 4件/日 (50%)
+*/
+function getVisitLimits(role, position) {
+  const isManager = position === "manager";
+  if (role === "therapist") {
+    return { am: isManager ? 2 : 3, pm: isManager ? 2 : 5 };
+  }
+  // nurse
+  return { am: isManager ? 2 : 3, pm: isManager ? 1 : 3 };
+}
+
+const SAMPLE_STAFF = [
+  { id:1, name:"田中 花子", role:"nurse", position:"manager", color:COLORS[0] },
+  { id:2, name:"鈴木 太郎", role:"nurse", position:"staff", color:COLORS[1] },
+  { id:3, name:"佐藤 美咲", role:"nurse", position:"staff", color:COLORS[2] },
+  { id:4, name:"山本 健一", role:"therapist", position:"staff", color:COLORS[3] },
+];
+const WEEK_LABELS = [{i:1,l:"第1"},{i:2,l:"第2"},{i:3,l:"第3"},{i:4,l:"第4"},{i:5,l:"第5"}];
+
+/* Time slot types for visit scheduling */
+const TIME_SLOT_TYPES = [
+  { key: "fixed",  label: "時間固定" },
+  { key: "am",     label: "午前枠" },
+  { key: "pm",     label: "午後枠" },
+  { key: "allday", label: "終日可" },
+];
+
+/* Get preferredTime string and period from timeType for scheduling */
+function resolveTimeSlot(slot) {
+  const tt = slot.timeType || "fixed";
+  if (tt === "fixed") return { preferredTime: slot.preferredTime || "09:00", period: strToM(slot.preferredTime || "09:00") < 12 * 60 ? "am" : "pm" };
+  if (tt === "am")    return { preferredTime: "09:00", period: "am" };
+  if (tt === "pm")    return { preferredTime: "13:00", period: "pm" };
+  // allday: scheduler will decide based on capacity
+  return { preferredTime: "09:00", period: "flex" };
+}
+
+function timeSlotLabel(slot) {
+  const tt = slot.timeType || "fixed";
+  if (tt === "fixed") return slot.preferredTime || "09:00";
+  const obj = TIME_SLOT_TYPES.find(t => t.key === tt);
+  return obj ? obj.label : tt;
+}
+const ALL_WEEKS = [1,2,3,4,5];
+
+/* Get the Nth occurrence of this weekday in the month (1-based) */
+function weekOfMonth(year, month, day) {
+  const dow = new Date(year, month, day).getDay();
+  let count = 0;
+  for (let d = 1; d <= day; d++) {
+    if (new Date(year, month, d).getDay() === dow) count++;
+  }
+  return count;
+}
+
+const SAMPLE_PATIENTS = [
+  { id:1, name:"山田 一郎",   address:"東京都新宿区西新宿1-1-1",   lat:35.6938, lng:139.7034, assignedStaffId:null,
+    visitSlots:[
+      { id:1, weeks:[1,2,3,4,5], dow:1, visitType:"訪看Ⅰ-3", timeType:"fixed", preferredTime:"09:00" },
+      { id:2, weeks:[1,3],       dow:4, visitType:"訪看Ⅰ-3", timeType:"pm" },
+    ]},
+  { id:2, name:"高橋 和子",   address:"東京都新宿区歌舞伎町2-3-4", lat:35.6966, lng:139.7031, assignedStaffId:null,
+    visitSlots:[
+      { id:1, weeks:[1,2,3,4,5], dow:1, visitType:"医療看護45", timeType:"am" },
+      { id:2, weeks:[1,2,3,4,5], dow:3, visitType:"医療看護45", timeType:"fixed", preferredTime:"10:30" },
+      { id:3, weeks:[2,4],       dow:5, visitType:"医療看護45", timeType:"pm" },
+    ]},
+  { id:3, name:"伊藤 正男",   address:"東京都渋谷区渋谷1-2-3",     lat:35.6580, lng:139.7016, assignedStaffId:null,
+    visitSlots:[{ id:1, weeks:[1,2,3,4,5], dow:2, visitType:"訪看Ⅰ-2", timeType:"fixed", preferredTime:"09:30" }]},
+  { id:4, name:"渡辺 幸子",   address:"東京都渋谷区神宮前5-6-7",   lat:35.6654, lng:139.7072, assignedStaffId:null,
+    visitSlots:[{ id:1, weeks:[1,2,3,4,5], dow:3, visitType:"医療看護30", timeType:"fixed", preferredTime:"14:00" }]},
+  { id:5, name:"中村 秀夫",   address:"東京都新宿区四谷3-8-9",     lat:35.6871, lng:139.7197, assignedStaffId:null,
+    visitSlots:[
+      { id:1, weeks:[1,2,3,4,5], dow:1, visitType:"医療看護60", timeType:"allday" },
+      { id:2, weeks:[1,2,3,4,5], dow:5, visitType:"医療看護60", timeType:"am" },
+    ]},
+  { id:6, name:"小林 美代子", address:"東京都中野区中野4-10-11",   lat:35.7065, lng:139.6659, assignedStaffId:null,
+    visitSlots:[{ id:1, weeks:[1,2,3,4,5], dow:4, visitType:"訪看Ⅰ-3", timeType:"pm" }]},
+  { id:7, name:"阿部 信二",   address:"東京都杉並区高円寺南3-5-2", lat:35.7051, lng:139.6496, assignedStaffId:4,
+    visitSlots:[
+      { id:1, weeks:[1,2,3,4,5], dow:1, visitType:"訪看Ⅰ-5", timeType:"fixed", preferredTime:"10:00" },
+      { id:2, weeks:[1,2,3,4,5], dow:4, visitType:"訪看Ⅰ-5", timeType:"am" },
+    ]},
+  { id:8, name:"吉田 節子",   address:"東京都中野区東中野1-7-8",   lat:35.7084, lng:139.6804, assignedStaffId:4,
+    visitSlots:[
+      { id:1, weeks:[1,2,3,4,5], dow:1, visitType:"医療リハ", timeType:"fixed", preferredTime:"14:30" },
+      { id:2, weeks:[1,2,3,4,5], dow:3, visitType:"医療リハ", timeType:"pm" },
+      { id:3, weeks:[1,2,3,4,5], dow:5, visitType:"医療リハ", timeType:"allday" },
+    ]},
+];
+
+/* ===== Utility Functions ===== */
+function getVT(code){ return VISIT_TYPES.find(v=>v.code===code)||VISIT_TYPES[0]; }
+function mToStr(m){ return `${String(Math.floor(m/60)).padStart(2,"0")}:${String(m%60).padStart(2,"0")}`; }
+function strToM(s){ const [h,m]=s.split(":").map(Number); return h*60+m; }
+function getDIM(y,m){ return new Date(y,m+1,0).getDate(); }
+function fmtEst(m){ if(m<60)return `${Math.round(m)}分`; const h=Math.floor(m/60),mn=Math.round(m%60); return mn>0?`${h}時間${mn}分`:`${h}時間`; }
+function sortByKana(arr){ return [...arr].sort((a,b)=>a.name.localeCompare(b.name,"ja")); }
+function dowLabel(days){ if(!days||days.length===0)return"未設定"; return DOW_LABELS.filter(d=>days.includes(d.i)).map(d=>d.l).join("・"); }
+
+/* Format weeks array for display */
+function weeksLabel(weeks) {
+  if (!weeks || weeks.length === 0) return "";
+  if (weeks.length === 5) return "毎週";
+  return weeks.map(w => "第" + w).join("・");
+}
+
+/* Get primary assignRole from patient's visitSlots */
+function getPatientPrimaryRole(p) {
+  if (!p.visitSlots || p.visitSlots.length === 0) return "nurse";
+  return getVT(p.visitSlots[0].visitType).role;
+}
+
+/* ===== Travel Time: Estimation Fallback ===== */
+function calcDist(a,b){ if(!a.lat||!b.lat)return 1.5; const dx=(a.lat-b.lat)*111,dy=(a.lng-b.lng)*91; return Math.sqrt(dx*dx+dy*dy); }
+function estimateTravelMin(a,b){ return Math.max(Math.ceil(calcDist(a,b)*3.5),5); }
+
+/* ===== Google Maps Helpers ===== */
+function gmapsDirectionUrl(from, to) {
+  const origin = from.address || `${from.lat},${from.lng}`;
+  const dest = to.address || `${to.lat},${to.lng}`;
+  return `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(origin)}&destination=${encodeURIComponent(dest)}&travelmode=driving`;
+}
+function gmapsMultiUrl(station, visits) {
+  if (visits.length === 0) return "";
+  const origin = station.address;
+  const dest = visits[visits.length - 1].address;
+  const waypoints = visits.slice(0, -1).map(v => v.address).join("|");
+  let url = `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(origin)}&destination=${encodeURIComponent(dest)}&travelmode=driving`;
+  if (waypoints) url += `&waypoints=${encodeURIComponent(waypoints)}`;
+  return url;
+}
+
+/* Load Google Maps JS API dynamically */
+let gmapsPromise = null;
+function loadGmaps(apiKey) {
+  if (!apiKey) return Promise.reject("No API key");
+  if (window.google?.maps?.DistanceMatrixService) return Promise.resolve();
+  if (gmapsPromise) return gmapsPromise;
+  gmapsPromise = new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = `https://maps.googleapis.com/maps/api/js?key=${apiKey}&libraries=geometry`;
+    s.async = true;
+    s.onload = () => resolve();
+    s.onerror = () => { gmapsPromise = null; reject("Failed to load Google Maps"); };
+    document.head.appendChild(s);
+  });
+  return gmapsPromise;
+}
+
+/* Fetch real travel times via Distance Matrix API */
+async function fetchTravelTimes(apiKey, origins, destinations) {
+  try {
+    await loadGmaps(apiKey);
+    const service = new window.google.maps.DistanceMatrixService();
+    return new Promise((resolve, reject) => {
+      service.getDistanceMatrix({
+        origins: origins.map(o => o.address ? o.address : new window.google.maps.LatLng(o.lat, o.lng)),
+        destinations: destinations.map(d => d.address ? d.address : new window.google.maps.LatLng(d.lat, d.lng)),
+        travelMode: window.google.maps.TravelMode.DRIVING,
+      }, (response, status) => {
+        if (status === "OK") resolve(response);
+        else reject(status);
+      });
+    });
+  } catch (e) {
+    throw e;
+  }
+}
+
+/* ===== Route Optimization ===== */
+function optimizeRoute(visits, travelCache) {
+  if (visits.length <= 1) return visits;
+  const rem = [...visits], route = [];
+  let cur = STATION_POS;
+  while (rem.length > 0) {
+    let ni = 0, md = Infinity;
+    for (let i = 0; i < rem.length; i++) {
+      const key = `${cur.lat},${cur.lng}->${rem[i].lat},${rem[i].lng}`;
+      const d = travelCache[key] !== undefined ? travelCache[key] : estimateTravelMin(cur, rem[i]);
+      if (d < md) { md = d; ni = i; }
+    }
+    route.push(rem[ni]); cur = rem[ni]; rem.splice(ni, 1);
+  }
+  return route;
+}
+
+/* ===== Schedule Generation ===== */
+function generateSchedule(patients, year, month) {
+  const dim = getDIM(year, month), sched = {};
+  for (let d = 1; d <= dim; d++) {
+    const ds = `${year}-${String(month + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    sched[ds] = [];
+  }
+  patients.forEach(p => {
+    const slots = p.visitSlots || [];
+    for (let d = 1; d <= dim; d++) {
+      const dow = new Date(year, month, d).getDay();
+      const wom = weekOfMonth(year, month, d);
+      const ds = `${year}-${String(month + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+      slots.forEach(slot => {
+        if (slot.dow === dow && (slot.weeks || ALL_WEEKS).includes(wom)) {
+          const vt = getVT(slot.visitType);
+          const resolved = resolveTimeSlot(slot);
+          if (sched[ds]) sched[ds].push({
+            patientId: p.id, patientName: p.name, address: p.address,
+            assignRole: vt.role, visitType: slot.visitType, duration: vt.duration,
+            preferredTime: resolved.preferredTime, timePeriod: resolved.period,
+            timeType: slot.timeType || "fixed",
+            lat: p.lat, lng: p.lng,
+            assignedStaffId: p.assignedStaffId || null,
+          });
+        }
+      });
+    }
+  });
+  return sched;
+}
+
+/* ===== Daily Scheduling ===== */
+const AM_DEFAULT_START = 9 * 60 + 30; // 09:30 default (nurse)
+const THERAPIST_AM_START = 9 * 60 + 10; // 09:10 default (therapist)
+const THERAPIST_DEFAULT_TRAVEL = 20; // therapist fixed travel time (min)
+
+function scheduleDay(visits, dateStr, shifts, staff, travelCache, pmStartModes) {
+  const date = new Date(dateStr + "T00:00:00");
+  const isWed = (date.getDay() === 3);
+
+  const availableByRole = { nurse: [], therapist: [] };
+  staff.forEach(s => {
+    const sh = shifts[`${dateStr}_${s.id}`] || "day";
+    if (sh !== "off") availableByRole[s.role]?.push({ ...s, shift: sh });
+  });
+
+  const visitsByRole = { nurse: [], therapist: [] };
+  visits.forEach(v => { if (visitsByRole[v.assignRole]) visitsByRole[v.assignRole].push(v); });
+
+  const staffVisits = {};
+  staff.forEach(s => {
+    const sh = shifts[`${dateStr}_${s.id}`] || "day";
+    staffVisits[s.id] = { shift: sh, amVisits: [], pmVisits: [] };
+  });
+
+  const _unassigned = []; // visits that couldn't be assigned to any available staff
+
+  // Weighted round-robin: distributes visits proportionally to each staff's capacity
+  // manager gets ~50%, staff gets 100% share
+  function weightedRoundRobin(visits, staffList, period) {
+    if (staffList.length === 0 || visits.length === 0) return;
+    // Build weighted slots: staff with ratio 1.0 gets 2 slots, 0.5 gets 1 slot
+    const slots = [];
+    staffList.forEach(s => {
+      const pos = s.position || "staff";
+      const ratio = pos === "manager" ? 0.5 : 1.0;
+      const weight = Math.max(1, Math.round(ratio * 2)); // staff=2, manager=1
+      for (let w = 0; w < weight; w++) slots.push(s.id);
+    });
+    visits.forEach((v, i) => {
+      const sid = slots[i % slots.length];
+      if (period === "am") staffVisits[sid].amVisits.push(v);
+      else staffVisits[sid].pmVisits.push(v);
+    });
+  }
+
+  /* Sort visit into AM, PM, or flex based on timePeriod */
+  function sortVisitPeriod(v) {
+    const tp = v.timePeriod || (strToM(v.preferredTime) < 12 * 60 ? "am" : "pm");
+    return tp; // "am", "pm", or "flex"
+  }
+
+  // Nurse: weighted round-robin assignment
+  (() => {
+    const avail = availableByRole["nurse"];
+    const rv = visitsByRole["nurse"];
+    if (avail.length === 0) { rv.forEach(v => _unassigned.push({ ...v, reason: "看護師全員休み" })); return; }
+    const amV = [], pmV = [], flexV = [];
+    rv.forEach(v => { const p = sortVisitPeriod(v); if (p === "am") amV.push(v); else if (p === "pm") pmV.push(v); else flexV.push(v); });
+    const amStaff = avail.filter(s => s.shift === "day" || s.shift === "am");
+    const pmStaff = avail.filter(s => s.shift === "day" || s.shift === "pm");
+    // Distribute flex visits to the period with more remaining capacity
+    flexV.forEach(v => {
+      const amCap = amStaff.length > 0 ? amStaff.reduce((s, st) => s + getVisitLimits(st.role, st.position || "staff").am, 0) - amV.length : 0;
+      const pmCap = pmStaff.length > 0 ? pmStaff.reduce((s, st) => s + getVisitLimits(st.role, st.position || "staff").pm, 0) - pmV.length : 0;
+      if (amCap >= pmCap && amStaff.length > 0) amV.push(v);
+      else if (pmStaff.length > 0) pmV.push(v);
+      else amV.push(v);
+    });
+    if (amStaff.length > 0) {
+      weightedRoundRobin(optimizeRoute(amV, travelCache), amStaff, "am");
+    } else {
+      amV.forEach(v => _unassigned.push({ ...v, reason: "午前勤務の看護師なし" }));
+    }
+    if (pmStaff.length > 0) {
+      weightedRoundRobin(optimizeRoute(pmV, travelCache), pmStaff, "pm");
+    } else {
+      pmV.forEach(v => _unassigned.push({ ...v, reason: "午後勤務の看護師なし" }));
+    }
+  })();
+  // Therapist: assign by assignedStaffId (designated therapist per patient)
+  (() => {
+    const avail = availableByRole["therapist"];
+    const rv = visitsByRole["therapist"];
+    if (avail.length === 0) { rv.forEach(v => _unassigned.push({ ...v, reason: "セラピスト全員休み" })); return; }
+    const availIds = new Set(avail.map(a => a.id));
+    rv.forEach(v => {
+      const targetId = v.assignedStaffId;
+      const target = (targetId && availIds.has(targetId)) ? targetId : (avail[0]?.id);
+      if (!target || !staffVisits[target]) { _unassigned.push({ ...v, reason: "担当セラピスト不在" }); return; }
+      const p = sortVisitPeriod(v);
+      if (p === "pm") staffVisits[target].pmVisits.push(v);
+      else if (p === "am") staffVisits[target].amVisits.push(v);
+      else {
+        // flex: put where there's more capacity
+        const lim = getVisitLimits("therapist", (avail.find(a => a.id === target)?.position || "staff"));
+        if (staffVisits[target].amVisits.length < lim.am) staffVisits[target].amVisits.push(v);
+        else staffVisits[target].pmVisits.push(v);
+      }
+    });
+  })();
+
+  const result = {};
+  Object.entries(staffVisits).forEach(([sid, data]) => {
+    const nid = Number(sid);
+    const { shift, amVisits, pmVisits } = data;
+    if (shift === "off") { result[nid] = { shift: "off", visits: [], unscheduled: [] }; return; }
+    const shiftInfo = SHIFT_TYPES.find(s => s.key === shift) || SHIFT_TYPES[0];
+    const scheduled = [];
+    const unscheduled = [];
+
+    // Determine visit limits based on role + position (manager vs staff)
+    const staffObj = staff.find(s => s.id === nid);
+    const isTherapist = staffObj && staffObj.role === "therapist";
+    const staffPosition = staffObj?.position || "staff";
+    const limits = getVisitLimits(staffObj?.role || "nurse", staffPosition);
+    const amMaxVisits = limits.am;
+    const pmMaxVisits = limits.pm;
+    const amStart = isTherapist ? THERAPIST_AM_START : AM_DEFAULT_START;
+
+    const getTM = (a, b) => {
+      if (isTherapist) return THERAPIST_DEFAULT_TRAVEL; // therapist: fixed 20min
+      const key = `${a.lat},${a.lng}->${b.lat},${b.lng}`;
+      return travelCache[key] !== undefined ? travelCache[key] : estimateTravelMin(a, b);
+    };
+
+    if (shift !== "pm") {
+      const optAM = optimizeRoute(amVisits, travelCache);
+      let cur = Math.max(shiftInfo.start, amStart), prev = STATION_POS, count = 0;
+      optAM.forEach(v => {
+        if (count >= amMaxVisits || cur >= 11 * 60 + 30) { unscheduled.push({ ...v, reason: "午前枠超過", staffId: nid }); return; }
+        const travel = getTM(prev, v);
+        const prefM = strToM(v.preferredTime);
+        const start = Math.max(cur + travel, Math.min(prefM, 11 * 60));
+        if (start + v.duration > 12 * 60) { unscheduled.push({ ...v, reason: "時間超過", staffId: nid }); return; }
+        scheduled.push({ ...v, scheduledStart: start, scheduledEnd: start + v.duration, travelBefore: travel, staffId: nid });
+        cur = start + v.duration; prev = v; count++;
+      });
+    }
+
+    if (shift !== "am") {
+      const optPM = optimizeRoute(pmVisits, travelCache);
+      const pmEarliest = isWed ? 14 * 60 : 13 * 60;
+      let cur = shift === "pm" ? shiftInfo.start : pmEarliest;
+      if (shift === "day") cur = Math.max(cur, isWed ? 14 * 60 : 13 * 60);
+      if (isWed) cur = Math.max(cur, 14 * 60);
+      // PM start location: per-staff setting
+      const staffPmMode = (pmStartModes && pmStartModes[nid]) || "lastVisit";
+      let prev = (staffPmMode !== "station" && scheduled.length > 0) ? scheduled[scheduled.length - 1] : STATION_POS;
+      let count = 0;
+      optPM.forEach(v => {
+        if (count >= pmMaxVisits || cur >= 16 * 60 + 30) { unscheduled.push({ ...v, reason: "午後枠超過", staffId: nid }); return; }
+        const travel = getTM(prev, v);
+        const prefM = strToM(v.preferredTime);
+        const start = Math.max(cur + travel, Math.min(prefM, 16 * 60));
+        if (start < pmEarliest || start + v.duration > shiftInfo.end) { unscheduled.push({ ...v, reason: "時間超過", staffId: nid }); return; }
+        scheduled.push({ ...v, scheduledStart: start, scheduledEnd: start + v.duration, travelBefore: travel, staffId: nid });
+        cur = start + v.duration; prev = v; count++;
+      });
+    }
+
+    result[nid] = { shift, visits: scheduled, unscheduled };
+  });
+  result._unassigned = _unassigned;
+  return result;
+}
+
+/* ===== Styles ===== */
+const S = {
+  btn: { padding: "7px 14px", borderRadius: 8, border: "none", cursor: "pointer", fontSize: 13, fontWeight: 600, transition: "all 0.12s" },
+  input: { width: "100%", padding: "7px 10px", border: "1px solid #D1D5DB", borderRadius: 8, fontSize: 13, boxSizing: "border-box" },
+  label: { display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 3 },
+};
+
+/* ===== Small UI Components ===== */
+function Modal({ open, onClose, title, children }) {
+  if (!open) return null;
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.4)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1000 }}>
+      <div style={{ background: "#fff", borderRadius: 12, padding: 22, maxWidth: 560, width: "92%", maxHeight: "88vh", overflow: "auto", boxShadow: "0 20px 60px rgba(0,0,0,0.3)" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+          <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>{title}</h3>
+          <button onClick={onClose} style={{ background: "none", border: "none", fontSize: 20, cursor: "pointer", color: "#666" }}>✕</button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function RoleTag({ role }) {
+  const isN = role === "nurse";
+  return <span style={{ padding: "2px 8px", borderRadius: 8, fontSize: 11, fontWeight: 600, background: isN ? "#DBEAFE" : "#F3E8FF", color: isN ? "#2563EB" : "#7C3AED" }}>{isN ? "看護師" : "セラピスト"}</span>;
+}
+function PositionTag({ position }) {
+  const isM = position === "manager";
+  return <span style={{ padding: "1px 6px", borderRadius: 6, fontSize: 10, fontWeight: 600, background: isM ? "#FEF3C7" : "#F0FDF4", color: isM ? "#92400E" : "#16A34A", border: isM ? "1px solid #FDE68A" : "1px solid #BBF7D0" }}>{isM ? "管理者" : "スタッフ"}</span>;
+}
+function StaffTag({ s }) {
+  if (!s) return <span style={{ fontSize: 11, color: "#999" }}>—</span>;
+  return <span style={{ display: "inline-flex", alignItems: "center", gap: 3, padding: "2px 8px", borderRadius: 12, fontSize: 11, fontWeight: 600, color: "#fff", background: s.color }}>{s.role === "therapist" ? "🦿" : "🩺"} {s.name}</span>;
+}
+
+/* ===== Patient Form ===== */
+function PatientForm({ patient, onSave, onCancel, staff }) {
+  const therapists = (staff || []).filter(s => s.role === "therapist");
+  const [f, setF] = useState(() => {
+    if (patient) return { ...patient, visitSlots: (patient.visitSlots || []).map(s => ({ ...s })) };
+    return { name: "", address: "", lat: 35.69 + (Math.random() - 0.5) * 0.04, lng: 139.70 + (Math.random() - 0.5) * 0.04, assignedStaffId: null,
+      visitSlots: [{ id: 1, weeks: [1,2,3,4,5], dow: 1, visitType: "訪看Ⅰ-3", timeType: "fixed", preferredTime: "09:00" }] };
+  });
+  const [nextSlotId, setNextSlotId] = useState(() => {
+    const ids = (f.visitSlots || []).map(s => s.id || 0);
+    return ids.length > 0 ? Math.max(...ids) + 1 : 1;
+  });
+
+  const addSlot = () => {
+    const ns = { id: nextSlotId, weeks: [1,2,3,4,5], dow: 1, visitType: "訪看Ⅰ-3", timeType: "fixed", preferredTime: "09:00" };
+    setF({ ...f, visitSlots: [...(f.visitSlots || []), ns] });
+    setNextSlotId(nextSlotId + 1);
+  };
+  const removeSlot = (sid) => { setF({ ...f, visitSlots: (f.visitSlots || []).filter(s => s.id !== sid) }); };
+  const updateSlot = (sid, key, val) => {
+    setF({ ...f, visitSlots: (f.visitSlots || []).map(s => s.id === sid ? { ...s, [key]: val } : s) });
+  };
+  const toggleSlotWeek = (sid, w) => {
+    setF({ ...f, visitSlots: (f.visitSlots || []).map(s => {
+      if (s.id !== sid) return s;
+      const cur = s.weeks || [1,2,3,4,5];
+      return { ...s, weeks: cur.includes(w) ? cur.filter(x => x !== w) : [...cur, w].sort() };
+    })});
+  };
+
+  const hasTherapistSlot = (f.visitSlots || []).some(s => getVT(s.visitType).role === "therapist");
+  const thStyle = { padding: "6px 6px", textAlign: "left", fontWeight: 700, fontSize: 10, color: "#6B7280" };
+  const tdStyle = { padding: "4px 4px", verticalAlign: "middle" };
+  const selS = { ...S.input, padding: "4px 4px", fontSize: 11, margin: 0 };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div><label style={S.label}>利用者名 *</label><input style={S.input} value={f.name} onChange={e => setF({ ...f, name: e.target.value })} placeholder="例: 山田 太郎" /></div>
+      <div><label style={S.label}>住所 *</label><input style={S.input} value={f.address} onChange={e => setF({ ...f, address: e.target.value })} placeholder="例: 東京都新宿区西新宿1-1-1" /></div>
+      {hasTherapistSlot && therapists.length > 0 && (
+        <div><label style={S.label}>担当セラピスト</label>
+          <select style={S.input} value={f.assignedStaffId || ""} onChange={e => setF({ ...f, assignedStaffId: e.target.value ? Number(e.target.value) : null })}>
+            <option value="">未指定（自動割当）</option>
+            {therapists.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+          </select>
+        </div>
+      )}
+      <div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+          <label style={S.label}>訪問予定枠</label>
+          <button type="button" onClick={addSlot} style={{ ...S.btn, padding: "3px 10px", background: "#2563EB", color: "#fff", fontSize: 11 }}>+ 枠を追加</button>
+        </div>
+        {(f.visitSlots || []).length === 0 && <div style={{ padding: 12, textAlign: "center", color: "#9CA3AF", fontSize: 12, border: "1px dashed #D1D5DB", borderRadius: 8 }}>訪問予定枠がありません。「+ 枠を追加」で追加してください。</div>}
+        {(f.visitSlots || []).map((slot, idx) => {
+          const svt = getVT(slot.visitType);
+          return (
+            <div key={slot.id} style={{ border: "1px solid #E5E7EB", borderRadius: 8, padding: 10, marginBottom: 8, background: "#FAFBFC" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                <span style={{ fontSize: 12, fontWeight: 700, color: "#374151" }}>枠 {idx + 1}</span>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <RoleTag role={svt.role} />
+                  <button type="button" onClick={() => removeSlot(slot.id)} style={{ ...S.btn, padding: "2px 8px", background: "#FEE2E2", color: "#DC2626", fontSize: 10 }}>削除</button>
+                </div>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginBottom: 6 }}>
+                <div>
+                  <div style={{ fontSize: 10, fontWeight: 600, color: "#6B7280", marginBottom: 2 }}>曜日</div>
+                  <select style={selS} value={slot.dow} onChange={e => updateSlot(slot.id, "dow", Number(e.target.value))}>
+                    {DOW_LABELS.map(d => <option key={d.i} value={d.i}>{d.l}曜</option>)}
+                  </select>
+                </div>
+                <div>
+                  <div style={{ fontSize: 10, fontWeight: 600, color: "#6B7280", marginBottom: 2 }}>訪問種別</div>
+                  <select style={selS} value={slot.visitType} onChange={e => updateSlot(slot.id, "visitType", e.target.value)}>
+                    {VISIT_TYPES.map(v => <option key={v.code} value={v.code}>{v.label}</option>)}
+                  </select>
+                </div>
+              </div>
+              <div style={{ marginBottom: 8 }}>
+                <div style={{ fontSize: 10, fontWeight: 600, color: "#6B7280", marginBottom: 3 }}>開始時間枠</div>
+                <div style={{ display: "flex", gap: 3, alignItems: "center", flexWrap: "wrap" }}>
+                  {TIME_SLOT_TYPES.map(tt => {
+                    const active = (slot.timeType || "fixed") === tt.key;
+                    return <button key={tt.key} type="button" onClick={() => updateSlot(slot.id, "timeType", tt.key)}
+                      style={{ padding: "3px 10px", borderRadius: 6, border: active ? "2px solid #2563EB" : "1px solid #D1D5DB", background: active ? "#DBEAFE" : "#fff", fontSize: 11, fontWeight: active ? 700 : 500, color: active ? "#2563EB" : "#6B7280", cursor: "pointer" }}>{tt.label}</button>;
+                  })}
+                  {(slot.timeType || "fixed") === "fixed" && (
+                    <select style={{ ...selS, width: 80, marginLeft: 4 }} value={slot.preferredTime || "09:00"} onChange={e => updateSlot(slot.id, "preferredTime", e.target.value)}>
+                      {ALL_TIME_SLOTS.map(t => <option key={t} value={t}>{t}</option>)}
+                    </select>
+                  )}
+                </div>
+              </div>
+              <div>
+                <div style={{ fontSize: 10, fontWeight: 600, color: "#6B7280", marginBottom: 3 }}>対象週（月の第N週）</div>
+                <div style={{ display: "flex", gap: 3 }}>
+                  {WEEK_LABELS.map(w => {
+                    const active = (slot.weeks || ALL_WEEKS).includes(w.i);
+                    return <button key={w.i} type="button" onClick={() => toggleSlotWeek(slot.id, w.i)}
+                      style={{ padding: "3px 8px", borderRadius: 6, border: active ? "2px solid #2563EB" : "1px solid #D1D5DB", background: active ? "#DBEAFE" : "#fff", fontSize: 11, fontWeight: active ? 700 : 500, color: active ? "#2563EB" : "#6B7280", cursor: "pointer" }}>{w.l}</button>;
+                  })}
+                  <button type="button" onClick={() => updateSlot(slot.id, "weeks", [1,2,3,4,5])}
+                    style={{ padding: "3px 8px", borderRadius: 6, border: "1px solid #D1D5DB", background: "#F9FAFB", fontSize: 10, color: "#6B7280", cursor: "pointer", marginLeft: 4 }}>全週</button>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 6 }}>
+        <button onClick={onCancel} style={{ ...S.btn, background: "#F3F4F6", color: "#374151" }}>キャンセル</button>
+        <button onClick={() => { if (f.name && f.address && (f.visitSlots || []).length > 0) onSave(f); }} style={{ ...S.btn, background: "#2563EB", color: "#fff" }}>保存</button>
+      </div>
+    </div>
+  );
+}
+
+/* ===== Staff Form ===== */
+function StaffForm({ staff: st, onSave, onCancel, usedColors }) {
+  const ac = COLORS.find(c => !usedColors.includes(c)) || COLORS[0];
+  const [f, setF] = useState(st || { name: "", role: "nurse", position: "staff", color: ac });
+  const curLimits = getVisitLimits(f.role, f.position || "staff");
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div><label style={S.label}>氏名 *</label><input style={S.input} value={f.name} onChange={e => setF({ ...f, name: e.target.value })} placeholder="例: 田中 花子" /></div>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+        <div><label style={S.label}>職種</label><select style={S.input} value={f.role} onChange={e => setF({ ...f, role: e.target.value })}><option value="nurse">看護師</option><option value="therapist">セラピスト（理学療法士等）</option></select></div>
+        <div><label style={S.label}>役割</label><select style={S.input} value={f.position || "staff"} onChange={e => setF({ ...f, position: e.target.value })}>{POSITION_TYPES.map(p => <option key={p.key} value={p.key}>{p.label}（訪問{Math.round(p.ratio * 100)}%）</option>)}</select></div>
+      </div>
+      <div style={{ padding: 10, background: "#F0F9FF", borderRadius: 8, border: "1px solid #BAE6FD" }}>
+        <div style={{ fontSize: 11, color: "#0369A1", fontWeight: 600 }}>
+          📋 1日の訪問上限: 午前{curLimits.am}件 ＋ 午後{curLimits.pm}件 ＝ 最大{curLimits.am + curLimits.pm}件/日
+          {(f.position || "staff") === "manager" && <span style={{ marginLeft: 6, color: "#D97706" }}>（管理者: スタッフの約50%）</span>}
+        </div>
+      </div>
+      <div><label style={S.label}>カラー</label><div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>{COLORS.map(c => <button key={c} onClick={() => setF({ ...f, color: c })} style={{ width: 30, height: 30, borderRadius: "50%", background: c, border: f.color === c ? "3px solid #1F2937" : "3px solid transparent", cursor: "pointer" }} />)}</div></div>
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 6 }}>
+        <button onClick={onCancel} style={{ ...S.btn, background: "#F3F4F6", color: "#374151" }}>キャンセル</button>
+        <button onClick={() => { if (f.name) onSave(f); }} style={{ ...S.btn, background: "#2563EB", color: "#fff" }}>保存</button>
+      </div>
+    </div>
+  );
+}
+
+/* ===== Calendar View ===== */
+function CalendarView({ year, month, schedule, onSelectDate }) {
+  const dim = getDIM(year, month), firstDow = new Date(year, month, 1).getDay();
+  const today = new Date();
+  const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+  const cells = []; for (let i = 0; i < firstDow; i++) cells.push(null); for (let d = 1; d <= dim; d++) cells.push(d);
+  return (
+    <div style={{ overflowX: "auto" }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(7,1fr)", gap: 1, background: "#E5E7EB", borderRadius: 8, overflow: "hidden", minWidth: 700 }}>
+        {DAYS_JP.map((d, i) => <div key={d} style={{ padding: "7px 4px", textAlign: "center", fontWeight: 700, fontSize: 12, background: "#F3F4F6", color: i === 0 ? "#EF4444" : i === 6 ? "#3B82F6" : "#374151" }}>{d}</div>)}
+        {cells.map((day, idx) => {
+          if (day === null) return <div key={`e${idx}`} style={{ background: "#F9FAFB", minHeight: 80 }} />;
+          const ds = `${year}-${String(month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+          const vs = schedule[ds] || [];
+          const dow = (firstDow + day - 1) % 7; const isT = ds === todayStr;
+          const nC = vs.filter(v => v.assignRole === "nurse").length;
+          const tC = vs.filter(v => v.assignRole === "therapist").length;
+          return (
+            <div key={day} onClick={() => onSelectDate(ds)} style={{ background: isT ? "#EFF6FF" : "#fff", minHeight: 80, padding: 3, cursor: "pointer", position: "relative" }}
+              onMouseEnter={e => e.currentTarget.style.background = "#F0F9FF"} onMouseLeave={e => e.currentTarget.style.background = isT ? "#EFF6FF" : "#fff"}>
+              <div style={{ fontSize: 12, fontWeight: isT ? 800 : 500, color: dow === 0 ? "#EF4444" : dow === 6 ? "#3B82F6" : "#374151", marginBottom: 2 }}>
+                {isT ? <span style={{ background: "#2563EB", color: "#fff", borderRadius: "50%", width: 20, height: 20, display: "inline-flex", alignItems: "center", justifyContent: "center", fontSize: 11 }}>{day}</span> : day}
+              </div>
+              {nC > 0 && <div style={{ fontSize: 9, padding: "1px 4px", borderRadius: 3, background: "#DBEAFE", color: "#2563EB", fontWeight: 600, marginBottom: 1 }}>🩺看護 {nC}件</div>}
+              {tC > 0 && <div style={{ fontSize: 9, padding: "1px 4px", borderRadius: 3, background: "#F3E8FF", color: "#7C3AED", fontWeight: 600 }}>🦿リハ {tC}件</div>}
+              {vs.length > 0 && <div style={{ position: "absolute", bottom: 1, right: 3, fontSize: 9, color: "#9CA3AF" }}>{vs.length}件</div>}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/* ===== Gantt Timeline View ===== */
+const GANTT_START = 8 * 60; // 08:00
+const GANTT_END = 18 * 60;  // 18:00
+const GANTT_RANGE = GANTT_END - GANTT_START; // 600 min
+const GANTT_HOURS = [8,9,10,11,12,13,14,15,16,17,18];
+const STAFF_NAME_W = 130;
+const GANTT_TIMELINE_W = 900;
+
+function GanttView({ dateStr, scheduledData, staff, station, apiKey, onMoveVisit, onResetOverrides, hasOverrides, pmStartModes, onChangePmMode }) {
+  const [tooltip, setTooltip] = useState(null);
+  const [dragging, setDragging] = useState(null); // { staffId, visitIdx, startX, startY, origStart, currentStaffId }
+  const timelineRef = useRef(null);
+  const staffRowRefs = useRef({}); // { [staffId]: HTMLElement }
+  const date = new Date(dateStr + "T00:00:00");
+  const dayLabel = `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日（${DAYS_JP[date.getDay()]}）`;
+  const isWed = date.getDay() === 3;
+  const staffEntries = Object.entries(scheduledData).filter(([k]) => k !== "_unassigned");
+  const unassignedList = scheduledData._unassigned || [];
+  const totalV = staffEntries.reduce((s, [, d]) => s + d.visits.length, 0);
+  const totalUnscheduled = staffEntries.reduce((s, [, d]) => s + (d.unscheduled || []).length, 0) + unassignedList.length;
+  const allRouteUrl = (() => {
+    const allV = [];
+    staffEntries.forEach(([, d]) => d.visits.forEach(v => allV.push(v)));
+    return allV.length > 0 ? gmapsMultiUrl(station, allV) : "";
+  })();
+
+  const toPercent = (m) => ((m - GANTT_START) / GANTT_RANGE * 100);
+  const widthPercent = (start, end) => ((end - start) / GANTT_RANGE * 100);
+
+  // Visit type color mapping
+  const vtColor = (vt) => {
+    if (vt.includes("医療看護")) return { bg: "#DBEAFE", border: "#93C5FD", text: "#1E40AF" };
+    if (vt.includes("訪看Ⅰ-5") || vt.includes("医療リハ")) return { bg: "#F3E8FF", border: "#C4B5FD", text: "#6D28D9" };
+    if (vt.includes("訪看")) return { bg: "#E0F2FE", border: "#7DD3FC", text: "#0369A1" };
+    return { bg: "#F3F4F6", border: "#D1D5DB", text: "#374151" };
+  };
+
+  const ROW_H = 56;
+
+  // Drag handlers
+  const handleDragStart = useCallback((e, staffId, visitIdx, origStart) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setTooltip(null);
+    setDragging({ staffId, visitIdx, startX: e.clientX, startY: e.clientY, origStart, currentStaffId: staffId });
+  }, []);
+
+  useEffect(() => {
+    if (!dragging) return;
+    const handleMove = (e) => {
+      const tlEl = timelineRef.current;
+      if (!tlEl) return;
+      const rect = tlEl.getBoundingClientRect();
+      const tlWidth = rect.width;
+      const pxPerMin = tlWidth / GANTT_RANGE;
+      const dx = e.clientX - dragging.startX;
+      const dMin = Math.round(dx / pxPerMin / 5) * 5; // snap to 5-min
+      const newStart = Math.max(GANTT_START, Math.min(GANTT_END - 30, dragging.origStart + dMin));
+      // Detect which staff row the mouse is over
+      let targetStaffId = dragging.staffId;
+      for (const [sid, el] of Object.entries(staffRowRefs.current)) {
+        if (!el) continue;
+        const r = el.getBoundingClientRect();
+        if (e.clientY >= r.top && e.clientY <= r.bottom) { targetStaffId = Number(sid); break; }
+      }
+      setDragging(prev => prev ? { ...prev, currentStaffId: targetStaffId } : null);
+      onMoveVisit(dragging.staffId, dragging.visitIdx, newStart);
+    };
+    const handleUp = (e) => {
+      if (dragging) {
+        // Check if dropped on a different staff
+        let targetStaffId = dragging.staffId;
+        for (const [sid, el] of Object.entries(staffRowRefs.current)) {
+          if (!el) continue;
+          const r = el.getBoundingClientRect();
+          if (e.clientY >= r.top && e.clientY <= r.bottom) { targetStaffId = Number(sid); break; }
+        }
+        if (targetStaffId !== dragging.staffId) {
+          const tlEl = timelineRef.current;
+          if (tlEl) {
+            const rect = tlEl.getBoundingClientRect();
+            const pxPerMin = rect.width / GANTT_RANGE;
+            const dx = e.clientX - dragging.startX;
+            const dMin = Math.round(dx / pxPerMin / 5) * 5;
+            const newStart = Math.max(GANTT_START, Math.min(GANTT_END - 30, dragging.origStart + dMin));
+            onMoveVisit(dragging.staffId, dragging.visitIdx, newStart, targetStaffId);
+          }
+        }
+      }
+      setDragging(null);
+    };
+    window.addEventListener("mousemove", handleMove);
+    window.addEventListener("mouseup", handleUp);
+    return () => { window.removeEventListener("mousemove", handleMove); window.removeEventListener("mouseup", handleUp); };
+  }, [dragging, onMoveVisit]);
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12, flexWrap: "wrap", gap: 8 }}>
+        <div style={{ fontSize: 15, fontWeight: 700, color: "#1F2937" }}>
+          📅 {dayLabel}　—　合計 {totalV}件
+          {totalUnscheduled > 0 && <span style={{ marginLeft: 8, fontSize: 12, color: "#DC2626", background: "#FEE2E2", padding: "2px 8px", borderRadius: 6, fontWeight: 600 }}>⚠ 未設定 {totalUnscheduled}件</span>}
+          {isWed && <span style={{ marginLeft: 8, fontSize: 12, color: "#F59E0B", background: "#FEF3C7", padding: "2px 8px", borderRadius: 6 }}>水曜：12-14時 訪問なし</span>}
+        </div>
+        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          {hasOverrides && <button onClick={onResetOverrides} style={{ ...S.btn, padding: "4px 10px", fontSize: 10, background: "#FEE2E2", color: "#DC2626" }}>↩ 手動変更をリセット</button>}
+          {allRouteUrl && <a href={allRouteUrl} target="_blank" rel="noopener noreferrer" style={{ fontSize: 11, color: "#2563EB", textDecoration: "none", background: "#EFF6FF", padding: "4px 10px", borderRadius: 6, fontWeight: 600 }}>📍 Google Map全ルート確認</a>}
+        </div>
+      </div>
+      <div style={{ fontSize: 10, color: "#9CA3AF", marginBottom: 6 }}>※ ブロックを左右にドラッグして訪問時間を変更（5分刻み）、上下にドラッグして担当者を変更できます</div>
+
+      <div style={{ overflowX: "auto", border: "1px solid #E5E7EB", borderRadius: 10, background: "#fff" }}>
+        <div style={{ minWidth: STAFF_NAME_W + GANTT_TIMELINE_W + 20 }}>
+          {/* Header: time axis */}
+          <div style={{ display: "flex", borderBottom: "2px solid #E5E7EB" }}>
+            <div style={{ minWidth: STAFF_NAME_W, maxWidth: STAFF_NAME_W, padding: "8px 10px", fontWeight: 700, fontSize: 12, color: "#6B7280", background: "#F9FAFB", borderRight: "1px solid #E5E7EB" }}>職員</div>
+            <div ref={timelineRef} style={{ flex: 1, position: "relative", height: 32, background: "#F9FAFB" }}>
+              {GANTT_HOURS.map(h => (
+                <div key={h} style={{ position: "absolute", left: `${toPercent(h * 60)}%`, top: 0, bottom: 0, display: "flex", alignItems: "center", transform: "translateX(-50%)" }}>
+                  <span style={{ fontSize: 10, fontWeight: 600, color: "#6B7280" }}>{String(h).padStart(2, "0")}:00</span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Staff rows */}
+          {staff.map(s => {
+            const data = scheduledData[s.id] || { shift: "day", visits: [], unscheduled: [] };
+            const { shift, visits, unscheduled: unsched = [] } = data;
+            const shiftInfo = SHIFT_TYPES.find(x => x.key === shift) || SHIFT_TYPES[0];
+            const isOff = shift === "off";
+            const routeUrl = visits.length > 0 ? gmapsMultiUrl(station, visits) : "";
+
+            return (
+              <div key={s.id} ref={el => { staffRowRefs.current[s.id] = el; }} style={{ display: "flex", borderBottom: "1px solid #F3F4F6", minHeight: ROW_H, background: dragging && dragging.currentStaffId === s.id && dragging.staffId !== s.id ? "#EFF6FF" : "transparent", transition: "background 0.15s" }}>
+                {/* Staff name column */}
+                <div style={{ minWidth: STAFF_NAME_W, maxWidth: STAFF_NAME_W, padding: "6px 8px", borderRight: "1px solid #E5E7EB", display: "flex", flexDirection: "column", justifyContent: "center", background: "#fff" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                    <span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: s.color, flexShrink: 0 }} />
+                    <span style={{ fontWeight: 600, fontSize: 12, color: "#1F2937", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{s.name}</span>
+                    {s.position === "manager" && <span style={{ fontSize: 8, padding: "0px 4px", borderRadius: 4, background: "#FEF3C7", color: "#92400E", fontWeight: 700, border: "1px solid #FDE68A", lineHeight: "14px" }}>管理者</span>}
+                  </div>
+                  <div style={{ fontSize: 10, color: "#9CA3AF", marginTop: 2 }}>
+                    {isOff ? "休日" : shiftInfo.label}
+                    {visits.length > 0 && <span style={{ marginLeft: 4 }}>({visits.length}件)</span>}
+                    {unsched.length > 0 && <span style={{ marginLeft: 2, color: "#DC2626", fontWeight: 600 }}>+未{unsched.length}</span>}
+                    {!isOff && <span style={{ marginLeft: 2, fontSize: 9, color: "#9CA3AF" }}>[上限AM{(() => { const lim = getVisitLimits(s.role, s.position || "staff"); return lim.am; })()}+PM{(() => { const lim = getVisitLimits(s.role, s.position || "staff"); return lim.pm; })()}]</span>}
+                  </div>
+                  {!isOff && shift !== "pm" && shift !== "am" && (
+                    <div style={{ display: "flex", gap: 1, marginTop: 2 }}>
+                      <span style={{ fontSize: 8, color: "#9CA3AF", lineHeight: "16px" }}>午後:</span>
+                      {[["lastVisit","最終地"],["station","事業所"]].map(([k,l])=>{
+                        const active = (pmStartModes[s.id]||"lastVisit") === k;
+                        return <button key={k} onClick={()=>onChangePmMode(s.id,k)} style={{ padding:"1px 4px", fontSize:8, borderRadius:4, border: active?"1px solid #2563EB":"1px solid #D1D5DB", background: active?"#DBEAFE":"#fff", color: active?"#2563EB":"#9CA3AF", cursor:"pointer", fontWeight: active?700:400 }}>{l}</button>;
+                      })}
+                    </div>
+                  )}
+                  {routeUrl && <a href={routeUrl} target="_blank" rel="noopener noreferrer" style={{ fontSize: 9, color: "#2563EB", textDecoration: "none", marginTop: 1 }}>Map確認→</a>}
+                </div>
+
+                {/* Timeline area */}
+                <div style={{ flex: 1, position: "relative", minHeight: ROW_H, background: isOff ? "#FAFAFA" : "#fff" }}>
+                  {/* Hour grid lines */}
+                  {GANTT_HOURS.map(h => (
+                    <div key={h} style={{ position: "absolute", left: `${toPercent(h * 60)}%`, top: 0, bottom: 0, width: 1, background: h === 12 || h === 13 ? "#FDE68A" : "#F3F4F6", zIndex: 0 }} />
+                  ))}
+
+                  {/* Lunch break zone */}
+                  <div style={{ position: "absolute", left: `${toPercent(12 * 60)}%`, width: `${widthPercent(12 * 60, 13 * 60)}%`, top: 0, bottom: 0, background: "repeating-linear-gradient(45deg, transparent, transparent 4px, #FEF3C7 4px, #FEF3C7 8px)", zIndex: 0, opacity: 0.5 }} />
+
+                  {/* Wednesday 12-14 block */}
+                  {isWed && <div style={{ position: "absolute", left: `${toPercent(12 * 60)}%`, width: `${widthPercent(12 * 60, 14 * 60)}%`, top: 0, bottom: 0, background: "repeating-linear-gradient(45deg, transparent, transparent 4px, #FEF3C7 4px, #FEF3C7 8px)", zIndex: 0, opacity: 0.6 }} />}
+
+                  {/* Off duty overlay */}
+                  {isOff && <div style={{ position: "absolute", inset: 0, background: "#F5F5F5", zIndex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}><span style={{ fontSize: 12, color: "#D1D5DB", fontWeight: 600 }}>勤務外</span></div>}
+
+                  {/* Shift range indicator */}
+                  {!isOff && shift !== "day" && (
+                    <div style={{ position: "absolute", left: `${toPercent(shiftInfo.start)}%`, width: `${widthPercent(shiftInfo.start, shiftInfo.end)}%`, top: 0, bottom: 0, background: shiftInfo.color, opacity: 0.15, zIndex: 0 }} />
+                  )}
+
+                  {/* Visit blocks */}
+                  {visits.map((v, vi) => {
+                    const colors = vtColor(v.visitType);
+                    const left = toPercent(v.scheduledStart);
+                    const w = widthPercent(v.scheduledStart, v.scheduledEnd);
+                    const prevLoc = vi === 0 ? station : visits[vi - 1];
+                    const dirUrl = gmapsDirectionUrl(prevLoc, v);
+                    const isDraggingThis = dragging && dragging.staffId === s.id && dragging.visitIdx === vi;
+
+                    // Travel block before visit
+                    const travelLeft = toPercent(v.scheduledStart - v.travelBefore);
+                    const travelW = widthPercent(v.scheduledStart - v.travelBefore, v.scheduledStart);
+
+                    return (
+                      <div key={vi}>
+                        {/* Travel indicator */}
+                        {v.travelBefore > 0 && !isDraggingThis && (
+                          <div style={{ position: "absolute", left: `${travelLeft}%`, width: `${travelW}%`, top: "50%", height: 2, background: s.color, opacity: 0.3, zIndex: 1, transform: "translateY(-1px)" }} />
+                        )}
+                        {/* Draggable visit block */}
+                        <div
+                          style={{
+                            position: "absolute", left: `${left}%`, width: `${Math.max(w, 1.5)}%`,
+                            top: 6, bottom: 6,
+                            background: colors.bg, border: `1.5px solid ${isDraggingThis ? "#F59E0B" : colors.border}`, borderRadius: 5,
+                            zIndex: isDraggingThis ? 10 : 2, cursor: "grab", overflow: "hidden", padding: "2px 4px",
+                            display: "flex", flexDirection: "column", justifyContent: "center",
+                            transition: isDraggingThis ? "none" : "box-shadow 0.12s, left 0.1s",
+                            boxShadow: isDraggingThis ? "0 4px 12px rgba(0,0,0,0.25)" : "0 1px 2px rgba(0,0,0,0.06)",
+                            opacity: isDraggingThis ? 0.9 : 1,
+                            userSelect: "none",
+                          }}
+                          onMouseDown={(e) => handleDragStart(e, s.id, vi, v.scheduledStart)}
+                          onMouseEnter={(e) => { if (!dragging) { const r = e.currentTarget.getBoundingClientRect(); setTooltip({ x: r.left, y: r.bottom + 4, v, s, i: vi, dirUrl }); } }}
+                          onMouseLeave={() => setTooltip(null)}
+                          onDoubleClick={() => window.open(dirUrl, "_blank")}
+                        >
+                          <div style={{ fontSize: 10, fontWeight: 700, color: colors.text, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", lineHeight: 1.2 }}>
+                            {v.patientName}
+                          </div>
+                          <div style={{ fontSize: 8, color: colors.text, opacity: 0.8, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", lineHeight: 1.2 }}>
+                            {mToStr(v.scheduledStart)} {v.visitType}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {/* Unscheduled visit indicators (right side) */}
+                  {unsched.length > 0 && (
+                    <div style={{ position: "absolute", right: 4, top: 4, bottom: 4, display: "flex", flexDirection: "column", gap: 2, zIndex: 3, justifyContent: "center" }}>
+                      {unsched.map((uv, ui) => (
+                        <div key={`u${ui}`}
+                          style={{ background: "#FEE2E2", border: "1.5px dashed #FCA5A5", borderRadius: 4, padding: "1px 6px", fontSize: 9, fontWeight: 600, color: "#DC2626", whiteSpace: "nowrap", cursor: "default", lineHeight: 1.3 }}
+                          onMouseEnter={(e) => { const r = e.currentTarget.getBoundingClientRect(); setTooltip({ x: r.left, y: r.bottom + 4, v: { ...uv, scheduledStart: 0, scheduledEnd: 0, travelBefore: 0 }, s, i: -1, dirUrl: "", isUnscheduled: true, reason: uv.reason }); }}
+                          onMouseLeave={() => setTooltip(null)}
+                        >
+                          ✕ {uv.patientName}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+
+          {/* Unassigned visits row (staff unavailable) */}
+          {unassignedList.length > 0 && (
+            <div style={{ display: "flex", borderBottom: "1px solid #F3F4F6", minHeight: ROW_H, background: "#FFF5F5" }}>
+              <div style={{ minWidth: STAFF_NAME_W, maxWidth: STAFF_NAME_W, padding: "6px 8px", borderRight: "1px solid #E5E7EB", display: "flex", flexDirection: "column", justifyContent: "center", background: "#FEF2F2" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                  <span style={{ fontSize: 14 }}>⚠️</span>
+                  <span style={{ fontWeight: 700, fontSize: 12, color: "#DC2626" }}>未割当</span>
+                </div>
+                <div style={{ fontSize: 10, color: "#EF4444", marginTop: 2, fontWeight: 600 }}>{unassignedList.length}件</div>
+              </div>
+              <div style={{ flex: 1, position: "relative", minHeight: ROW_H, background: "#FFF5F5", display: "flex", alignItems: "center", padding: "4px 8px", gap: 4, flexWrap: "wrap" }}>
+                {unassignedList.map((uv, ui) => (
+                  <div key={`ua${ui}`}
+                    style={{ background: "#FEE2E2", border: "1.5px dashed #FCA5A5", borderRadius: 5, padding: "4px 8px", fontSize: 10, fontWeight: 600, color: "#DC2626", whiteSpace: "nowrap", cursor: "default" }}
+                    onMouseEnter={(e) => { const r = e.currentTarget.getBoundingClientRect(); setTooltip({ x: r.left, y: r.bottom + 4, v: { ...uv, scheduledStart: 0, scheduledEnd: 0, travelBefore: 0 }, s: null, i: -1, dirUrl: "", isUnscheduled: true, reason: uv.reason }); }}
+                    onMouseLeave={() => setTooltip(null)}
+                  >
+                    ✕ {uv.patientName} <span style={{ fontSize: 8, color: "#F87171", fontWeight: 400 }}>({uv.reason})</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Lunch label row */}
+          <div style={{ display: "flex", borderTop: "1px solid #E5E7EB" }}>
+            <div style={{ minWidth: STAFF_NAME_W, maxWidth: STAFF_NAME_W, borderRight: "1px solid #E5E7EB", background: "#F9FAFB" }} />
+            <div style={{ flex: 1, position: "relative", height: 20, background: "#FFFBEB" }}>
+              <div style={{ position: "absolute", left: `${toPercent(12 * 60)}%`, width: `${widthPercent(12 * 60, 13 * 60)}%`, top: 0, bottom: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                <span style={{ fontSize: 9, color: "#D97706", fontWeight: 600 }}>🍱 昼休憩</span>
+              </div>
+              {isWed && (
+                <div style={{ position: "absolute", left: `${toPercent(13 * 60)}%`, width: `${widthPercent(13 * 60, 14 * 60)}%`, top: 0, bottom: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                  <span style={{ fontSize: 9, color: "#D97706", fontWeight: 600 }}>水曜休</span>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Tooltip */}
+      {tooltip && (
+        <div style={{ position: "fixed", left: Math.min(tooltip.x, window.innerWidth - 280), top: tooltip.y, zIndex: 9999, background: "#fff", border: "1px solid #E5E7EB", borderRadius: 8, padding: 10, boxShadow: "0 4px 16px rgba(0,0,0,0.12)", maxWidth: 260, fontSize: 12 }}>
+          <div style={{ fontWeight: 700, marginBottom: 4, color: tooltip.isUnscheduled ? "#DC2626" : "#1F2937" }}>
+            {tooltip.isUnscheduled && "⚠ "}{tooltip.v.patientName}
+          </div>
+          <div style={{ color: "#6B7280", fontSize: 11, marginBottom: 2 }}>📍 {tooltip.v.address}</div>
+          {tooltip.isUnscheduled ? (
+            <div>
+              <div style={{ fontSize: 11, color: "#DC2626", fontWeight: 600, marginBottom: 2 }}>❌ スケジュール未設定</div>
+              <div style={{ fontSize: 11, color: "#6B7280" }}>理由: {tooltip.reason}</div>
+              <div style={{ fontSize: 11, color: "#6B7280" }}>📋 {tooltip.v.visitType}（{tooltip.v.duration}分）</div>
+              <div style={{ fontSize: 11, color: "#6B7280" }}>希望時間: {tooltip.v.timeType && tooltip.v.timeType !== "fixed" ? (TIME_SLOT_TYPES.find(t=>t.key===tooltip.v.timeType)||{}).label || tooltip.v.preferredTime : tooltip.v.preferredTime}</div>
+            </div>
+          ) : (
+            <div>
+              <div style={{ display: "flex", gap: 10, fontSize: 11, color: "#374151" }}>
+                <span>⏰ {mToStr(tooltip.v.scheduledStart)}-{mToStr(tooltip.v.scheduledEnd)}</span>
+                <span>📋 {tooltip.v.visitType}</span>
+              </div>
+              <div style={{ display: "flex", gap: 10, fontSize: 11, color: "#6B7280", marginTop: 2 }}>
+                <span>⏱ ケア{tooltip.v.duration}分</span>
+                <span>🚗 移動{tooltip.v.travelBefore}分</span>
+              </div>
+              <div style={{ marginTop: 4, fontSize: 10, color: "#2563EB" }}>ダブルクリックでGoogle Mapsを開く</div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Legend */}
+      <div style={{ display: "flex", gap: 12, marginTop: 10, flexWrap: "wrap", fontSize: 11, color: "#6B7280", alignItems: "center" }}>
+        <span style={{ fontWeight: 600 }}>凡例:</span>
+        {[
+          { label: "訪看（看護）", bg: "#E0F2FE", border: "#7DD3FC" },
+          { label: "医療看護", bg: "#DBEAFE", border: "#93C5FD" },
+          { label: "リハ", bg: "#F3E8FF", border: "#C4B5FD" },
+        ].map(l => (
+          <span key={l.label} style={{ display: "flex", alignItems: "center", gap: 3 }}>
+            <span style={{ display: "inline-block", width: 16, height: 12, background: l.bg, border: `1.5px solid ${l.border}`, borderRadius: 3 }} />
+            {l.label}
+          </span>
+        ))}
+        <span style={{ display: "flex", alignItems: "center", gap: 3 }}>
+          <span style={{ display: "inline-block", width: 16, height: 12, background: "repeating-linear-gradient(45deg, transparent, transparent 3px, #FEF3C7 3px, #FEF3C7 6px)", borderRadius: 3, border: "1px solid #FDE68A" }} />
+          昼休憩
+        </span>
+        <span style={{ display: "flex", alignItems: "center", gap: 3 }}>
+          <span style={{ display: "inline-block", width: 16, height: 3, background: "#3B82F6", opacity: 0.3, borderRadius: 1 }} />
+          移動
+        </span>
+        <span style={{ display: "flex", alignItems: "center", gap: 3 }}>
+          <span style={{ display: "inline-block", width: 16, height: 12, background: "#FEE2E2", border: "1.5px dashed #FCA5A5", borderRadius: 3 }} />
+          未設定
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/* ===== Shift Editor ===== */
+function ShiftEditor({ year, month, staff, shifts, setShifts }) {
+  const dim = getDIM(year, month);
+  const days = []; for (let d = 1; d <= dim; d++) days.push(d);
+  return (
+    <div style={{ overflowX: "auto" }}>
+      <table style={{ borderCollapse: "collapse", fontSize: 11, minWidth: Math.max(700, days.length * 32 + 140) }}>
+        <thead><tr><th style={{ padding: "6px 8px", position: "sticky", left: 0, background: "#fff", zIndex: 2, textAlign: "left", minWidth: 120, borderBottom: "2px solid #E5E7EB" }}>職員</th>
+          {days.map(d => { const dow = new Date(year, month, d).getDay(); return <th key={d} style={{ padding: "4px 2px", textAlign: "center", minWidth: 28, borderBottom: "2px solid #E5E7EB", color: dow === 0 ? "#EF4444" : dow === 6 ? "#3B82F6" : "#374151", fontSize: 10 }}><div>{d}</div><div style={{ fontSize: 9 }}>{DAYS_JP[dow]}</div></th>; })}
+        </tr></thead>
+        <tbody>{staff.map(s => (<tr key={s.id}><td style={{ padding: "4px 8px", position: "sticky", left: 0, background: "#fff", zIndex: 1, fontWeight: 600, whiteSpace: "nowrap", borderBottom: "1px solid #F3F4F6" }}><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: s.color, marginRight: 4 }} />{s.name}</td>
+          {days.map(d => { const ds = `${year}-${String(month + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`; const key = `${ds}_${s.id}`; const val = shifts[key] || "day"; const si = SHIFT_TYPES.find(x => x.key === val); return <td key={d} style={{ padding: 1, textAlign: "center", borderBottom: "1px solid #F3F4F6" }}><select value={val} onChange={e => setShifts({ ...shifts, [key]: e.target.value })} style={{ width: 28, padding: 1, border: "1px solid #E5E7EB", borderRadius: 4, fontSize: 9, background: si?.color || "#fff", cursor: "pointer" }}>{SHIFT_TYPES.map(st => <option key={st.key} value={st.key}>{st.label.charAt(0)}</option>)}</select></td>; })}
+        </tr>))}</tbody>
+      </table>
+      <div style={{ display: "flex", gap: 10, marginTop: 8, flexWrap: "wrap" }}>{SHIFT_TYPES.map(st => <span key={st.key} style={{ fontSize: 11, display: "flex", alignItems: "center", gap: 4 }}><span style={{ display: "inline-block", width: 14, height: 14, borderRadius: 3, background: st.color, border: "1px solid #D1D5DB" }} />{st.label}（{st.key === "off" ? "−" : `${mToStr(st.start)}-${mToStr(st.end)}`}）</span>)}</div>
+    </div>
+  );
+}
+
+/* ===== Stats Panel ===== */
+function StatsPanel({ schedule, staff, patients }) {
+  const total = Object.values(schedule).reduce((s, vs) => s + vs.length, 0);
+  const nurseV = Object.values(schedule).reduce((s, vs) => s + vs.filter(v => v.assignRole === "nurse").length, 0);
+  const theraV = Object.values(schedule).reduce((s, vs) => s + vs.filter(v => v.assignRole === "therapist").length, 0);
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(180px,1fr))", gap: 10 }}>
+      <div style={{ background: "#EFF6FF", borderRadius: 10, padding: 14, textAlign: "center" }}><div style={{ fontSize: 26, fontWeight: 800, color: "#2563EB" }}>{total}</div><div style={{ fontSize: 12, color: "#6B7280" }}>月間訪問合計</div></div>
+      <div style={{ background: "#DBEAFE", borderRadius: 10, padding: 14, textAlign: "center" }}><div style={{ fontSize: 26, fontWeight: 800, color: "#1D4ED8" }}>{nurseV}</div><div style={{ fontSize: 12, color: "#6B7280" }}>看護訪問数</div></div>
+      <div style={{ background: "#F3E8FF", borderRadius: 10, padding: 14, textAlign: "center" }}><div style={{ fontSize: 26, fontWeight: 800, color: "#7C3AED" }}>{theraV}</div><div style={{ fontSize: 12, color: "#6B7280" }}>リハ訪問数</div></div>
+      <div style={{ background: "#F0FDF4", borderRadius: 10, padding: 14, textAlign: "center" }}><div style={{ fontSize: 26, fontWeight: 800, color: "#16A34A" }}>{patients.length}</div><div style={{ fontSize: 12, color: "#6B7280" }}>利用者数</div></div>
+      <div style={{ background: "#FFF7ED", borderRadius: 10, padding: 14, textAlign: "center" }}><div style={{ fontSize: 26, fontWeight: 800, color: "#EA580C" }}>{staff.filter(s => s.role === "nurse").length}</div><div style={{ fontSize: 12, color: "#6B7280" }}>看護師数</div></div>
+      <div style={{ background: "#FDF4FF", borderRadius: 10, padding: 14, textAlign: "center" }}><div style={{ fontSize: 26, fontWeight: 800, color: "#A855F7" }}>{staff.filter(s => s.role === "therapist").length}</div><div style={{ fontSize: 12, color: "#6B7280" }}>セラピスト数</div></div>
+    </div>
+  );
+}
+
+/* ===== CSV Parser Utility ===== */
+function parseCSV(text) {
+  const lines = text.split(/\r?\n/).filter(l => l.trim());
+  if (lines.length < 2) return { headers: [], rows: [] };
+  const parseRow = (line) => {
+    const result = []; let cur = "", inQ = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (inQ) { if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; } else if (ch === '"') inQ = false; else cur += ch; }
+      else { if (ch === '"') inQ = true; else if (ch === ',') { result.push(cur.trim()); cur = ""; } else cur += ch; }
+    }
+    result.push(cur.trim());
+    return result;
+  };
+  const headers = parseRow(lines[0]);
+  const rows = lines.slice(1).map(l => {
+    const vals = parseRow(l);
+    const obj = {};
+    headers.forEach((h, i) => { obj[h] = vals[i] || ""; });
+    return obj;
+  });
+  return { headers, rows };
+}
+
+/* ===== Kaipoke Integration Panel ===== */
+function KaipokeIntegration({ patients, setPatients, staff, nextPId, setNextPId }) {
+  const [csvData, setCsvData] = useState(null);
+  const [csvPreview, setCsvPreview] = useState([]);
+  const [colMap, setColMap] = useState({ name: "", zip: "", pref: "", city: "", town: "", building: "" });
+  const [statusCol, setStatusCol] = useState("");
+  const [statusFilter, setStatusFilter] = useState("利用中"); // default: only active
+  const [importResult, setImportResult] = useState(null);
+  const [pasteText, setPasteText] = useState("");
+
+  const KAIPOKE_URL = "https://r.kaipoke.biz/kaipokebiz/login/COM020102.do";
+
+  const handleFile = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => processCSV(ev.target.result);
+    reader.readAsText(file, "Shift_JIS");
+  };
+
+  const handlePaste = () => {
+    if (!pasteText.trim()) return;
+    processCSV(pasteText);
+  };
+
+  const processCSV = (text) => {
+    const parsed = parseCSV(text);
+    setCsvData(parsed);
+    setCsvPreview(parsed.rows.slice(0, 5));
+    setImportResult(null);
+    // Auto-detect column mapping from headers
+    // Note: Kaipoke CSVs have both 利用者 and 請求先 address columns.
+    // We prefer the first match (利用者 columns) and skip 請求先 columns.
+    const newMap = { name: "", zip: "", pref: "", city: "", town: "", building: "" };
+    parsed.headers.forEach(h => {
+      // Skip billing/請求先 columns — we want patient address only
+      if (h.includes("請求先")) return;
+      if (!newMap.name && (h.includes("氏名") || h.includes("利用者名") || h.includes("名前"))) newMap.name = h;
+      else if (!newMap.zip && (h.includes("郵便") || h.includes("〒") || h.includes("zip"))) newMap.zip = h;
+      else if (!newMap.pref && (h.includes("都道府県") || h.includes("pref"))) newMap.pref = h;
+      else if (!newMap.city && (h.includes("市区町村") || h.includes("city"))) newMap.city = h;
+      else if (!newMap.town && (h.includes("町名") || h.includes("番地") || h.includes("丁目") || h.includes("town"))) newMap.town = h;
+      else if (!newMap.building && (h.includes("建物") || h.includes("マンション") || h.includes("アパート") || h.includes("building") || h.includes("ビル"))) newMap.building = h;
+    });
+    // Auto-detect 利用者状態 column
+    let detectedStatus = "";
+    parsed.headers.forEach(h => {
+      if (!detectedStatus && (h === "利用者状態" || h.includes("ステータス") || h.includes("状態"))) detectedStatus = h;
+    });
+    setStatusCol(detectedStatus);
+    setStatusFilter(detectedStatus ? "利用中" : "");
+    setColMap(newMap);
+  };
+
+  // Format zip: 6390227 → 〒639-0227
+  const fmtZip = (z) => {
+    if (!z) return "";
+    const d = z.replace(/[^0-9]/g, "");
+    if (d.length === 7) return "〒" + d.slice(0, 3) + "-" + d.slice(3);
+    return z;
+  };
+
+  const buildAddress = (row) => {
+    const zip = colMap.zip ? fmtZip(row[colMap.zip] || "") : "";
+    const parts = [
+      zip,
+      colMap.pref ? row[colMap.pref] || "" : "",
+      colMap.city ? row[colMap.city] || "" : "",
+      colMap.town ? row[colMap.town] || "" : "",
+      colMap.building ? row[colMap.building] || "" : "",
+    ].map(s => s.trim()).filter(Boolean);
+    return parts.join(" ");
+  };
+
+  // Get unique status values from data for filter dropdown
+  const statusValues = useMemo(() => {
+    if (!csvData || !statusCol) return [];
+    const vals = new Set();
+    csvData.rows.forEach(row => {
+      const v = (row[statusCol] || "").trim();
+      if (v) vals.add(v);
+    });
+    return [...vals].sort();
+  }, [csvData, statusCol]);
+
+  // Filter rows by status
+  const filteredRows = useMemo(() => {
+    if (!csvData) return [];
+    if (!statusCol || !statusFilter) return csvData.rows;
+    return csvData.rows.filter(row => (row[statusCol] || "").trim() === statusFilter);
+  }, [csvData, statusCol, statusFilter]);
+
+  const doImport = () => {
+    if (!csvData || filteredRows.length === 0) return;
+    const existingNames = new Set(patients.map(p => p.name));
+    let imported = 0, skipped = 0, statusSkipped = 0, pid = nextPId;
+    const newPatients = [...patients];
+
+    filteredRows.forEach(row => {
+      const name = (colMap.name ? row[colMap.name] : "").trim();
+      if (!name) { skipped++; return; }
+      if (existingNames.has(name)) { skipped++; return; }
+
+      const address = buildAddress(row);
+
+      newPatients.push({
+        id: pid++, name, address: address || "住所未設定",
+        lat: 35.69 + (Math.random() - 0.5) * 0.04,
+        lng: 139.70 + (Math.random() - 0.5) * 0.04,
+        assignedStaffId: null,
+        visitSlots: [{ id: 1, weeks: [1,2,3,4,5], dow: 1, visitType: "訪看Ⅰ-3", timeType: "fixed", preferredTime: "09:30" }],
+      });
+      existingNames.add(name);
+      imported++;
+    });
+
+    statusSkipped = csvData.rows.length - filteredRows.length;
+    setPatients(newPatients);
+    setNextPId(pid);
+    setImportResult({ imported, skipped, statusSkipped, total: csvData.rows.length, filtered: filteredRows.length });
+  };
+
+  const selStyle = { ...S.input, maxWidth: 200, fontSize: 12 };
+  const headers = csvData?.headers || [];
+
+  const ADDR_FIELDS = [
+    ["zip", "郵便番号"],
+    ["pref", "都道府県"],
+    ["city", "市区町村"],
+    ["town", "町名以下"],
+    ["building", "建物名"],
+  ];
+
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 18px", fontSize: 16, fontWeight: 700 }}>🔗 カイポケ連携・データインポート</h2>
+
+      {/* Kaipoke Direct Link */}
+      <div style={{ marginBottom: 20, padding: 16, background: "#EFF6FF", borderRadius: 10, border: "1px solid #BFDBFE" }}>
+        <h3 style={{ margin: "0 0 8px", fontSize: 14, fontWeight: 700, color: "#1E40AF" }}>📋 カイポケから利用者情報を取得</h3>
+        <p style={{ fontSize: 12, color: "#374151", margin: "0 0 10px", lineHeight: 1.7 }}>
+          カイポケにログインして利用者一覧をCSVエクスポートし、利用者名と住所を取り込みます。訪問予定枠は後から手動で設定してください。
+        </p>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <a href={KAIPOKE_URL} target="_blank" rel="noopener noreferrer"
+            style={{ ...S.btn, background: "#2563EB", color: "#fff", textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}>
+            🔗 カイポケを開く
+          </a>
+          <span style={{ fontSize: 11, color: "#6B7280" }}>→ ログイン → 利用者一覧 → CSVエクスポート or コピー</span>
+        </div>
+        <div style={{ marginTop: 10, padding: 10, background: "#fff", borderRadius: 8, border: "1px solid #E5E7EB" }}>
+          <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6, color: "#374151" }}>手順ガイド</div>
+          <div style={{ fontSize: 11, color: "#6B7280", lineHeight: 1.8 }}>
+            <strong>方法A（CSV）:</strong> カイポケ → 利用者管理 → 利用者一覧 → CSVダウンロード → 下の「CSVファイル選択」で読み込み<br />
+            <strong>方法B（コピペ）:</strong> カイポケ → 利用者一覧の表をCtrl+Aで全選択 → Ctrl+Cでコピー → 下のテキスト欄に貼り付け<br />
+            <strong>方法C（ブラウザ自動取得）:</strong> Claude in Chrome拡張をインストール・接続すると、Claudeがカイポケ画面から直接データを読み取れます
+          </div>
+        </div>
+      </div>
+
+      {/* CSV File Upload */}
+      <div style={{ marginBottom: 20, padding: 16, background: "#F9FAFB", borderRadius: 10, border: "1px solid #E5E7EB" }}>
+        <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 700 }}>📁 CSVファイルからインポート</h3>
+        <input type="file" accept=".csv,.tsv,.txt" onChange={handleFile} style={{ fontSize: 12, marginBottom: 10 }} />
+
+        <div style={{ marginTop: 10 }}>
+          <h4 style={{ margin: "0 0 6px", fontSize: 13, fontWeight: 700, color: "#6B7280" }}>📋 またはテキスト貼り付け</h4>
+          <textarea value={pasteText} onChange={e => setPasteText(e.target.value)}
+            placeholder={"氏名,郵便番号,都道府県,市区町村,町名以下,建物名\n山田太郎,160-0023,東京都,新宿区,西新宿1-1-1,○○マンション101"}
+            style={{ width: "100%", minHeight: 80, padding: 8, border: "1px solid #D1D5DB", borderRadius: 8, fontSize: 12, fontFamily: "monospace", boxSizing: "border-box", resize: "vertical" }} />
+          <button onClick={handlePaste} style={{ ...S.btn, background: "#10B981", color: "#fff", marginTop: 6 }}>テキストを読み込み</button>
+        </div>
+      </div>
+
+      {/* Column Mapping & Preview */}
+      {csvData && (
+        <div style={{ marginBottom: 20, padding: 16, background: "#F9FAFB", borderRadius: 10, border: "1px solid #E5E7EB" }}>
+          <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 700 }}>🔧 カラムマッピング（{csvData.rows.length}行検出）</h3>
+          <p style={{ fontSize: 11, color: "#6B7280", margin: "0 0 10px" }}>
+            CSVの列名と取り込み項目を対応付けてください。自動検出済みの項目はそのままでOKです。<br />
+            ※ インポートされるのは<strong>利用者名と住所のみ</strong>です。訪問予定枠（種別・曜日・週・時間）は後から利用者一覧で個別に設定してください。
+          </p>
+
+          {/* Name mapping */}
+          <div style={{ marginBottom: 12 }}>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "#1F2937", display: "block", marginBottom: 4 }}>👤 利用者名 *</label>
+            <select value={colMap.name} onChange={e => setColMap({ ...colMap, name: e.target.value })} style={selStyle}>
+              <option value="">（未設定）</option>
+              {headers.map(h => <option key={h} value={h}>{h}</option>)}
+            </select>
+          </div>
+
+          {/* Address mapping - 5 fields */}
+          <div style={{ padding: 12, background: "#fff", borderRadius: 8, border: "1px solid #E5E7EB", marginBottom: 14 }}>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "#1F2937", display: "block", marginBottom: 8 }}>📍 住所（複数列を結合して登録）</label>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))", gap: 8 }}>
+              {ADDR_FIELDS.map(([key, label]) => (
+                <div key={key}>
+                  <label style={{ fontSize: 11, fontWeight: 600, color: "#6B7280" }}>{label}</label>
+                  <select value={colMap[key]} onChange={e => setColMap({ ...colMap, [key]: e.target.value })} style={{ ...selStyle, maxWidth: "100%" }}>
+                    <option value="">（未設定）</option>
+                    {headers.map(h => <option key={h} value={h}>{h}</option>)}
+                  </select>
+                </div>
+              ))}
+            </div>
+            <div style={{ fontSize: 10, color: "#9CA3AF", marginTop: 6 }}>設定された列の値を結合して住所として登録します（空欄の列はスキップ）</div>
+          </div>
+
+          {/* Status filter */}
+          {statusCol && statusValues.length > 0 && (
+            <div style={{ marginBottom: 14, padding: 10, background: "#FEF3C7", borderRadius: 8, border: "1px solid #FDE68A" }}>
+              <label style={{ fontSize: 12, fontWeight: 700, color: "#92400E", display: "block", marginBottom: 6 }}>
+                🔍 利用者状態フィルター（列: {statusCol}）
+              </label>
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)} style={selStyle}>
+                  <option value="">すべて（{csvData.rows.length}件）</option>
+                  {statusValues.map(v => {
+                    const cnt = csvData.rows.filter(r => (r[statusCol] || "").trim() === v).length;
+                    return <option key={v} value={v}>{v}（{cnt}件）</option>;
+                  })}
+                </select>
+                <span style={{ fontSize: 11, color: "#92400E" }}>
+                  対象: <strong>{filteredRows.length}件</strong> / 全{csvData.rows.length}件
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Import preview - mapped result */}
+          {filteredRows.length > 0 && colMap.name && (
+            <div style={{ overflowX: "auto", marginBottom: 12 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4, color: "#2563EB" }}>
+                取り込みプレビュー（先頭10件 / 対象{filteredRows.length}件）
+              </div>
+              <table style={{ borderCollapse: "collapse", fontSize: 11, width: "100%" }}>
+                <thead><tr style={{ background: "#DBEAFE" }}>
+                  <th style={{ padding: "4px 8px", textAlign: "left", fontWeight: 600 }}>#</th>
+                  <th style={{ padding: "4px 8px", textAlign: "left", fontWeight: 600 }}>利用者名</th>
+                  <th style={{ padding: "4px 8px", textAlign: "left", fontWeight: 600 }}>結合住所</th>
+                  {statusCol && <th style={{ padding: "4px 8px", textAlign: "left", fontWeight: 600 }}>状態</th>}
+                </tr></thead>
+                <tbody>{filteredRows.slice(0, 10).map((row, ri) => {
+                  const name = (colMap.name ? row[colMap.name] : "").trim();
+                  const addr = buildAddress(row);
+                  return (
+                    <tr key={ri} style={{ borderBottom: "1px solid #EFF6FF" }}>
+                      <td style={{ padding: "3px 8px", color: "#9CA3AF" }}>{ri + 1}</td>
+                      <td style={{ padding: "3px 8px", fontWeight: 600 }}>{name || <span style={{ color: "#DC2626" }}>（空）</span>}</td>
+                      <td style={{ padding: "3px 8px", color: addr ? "#374151" : "#DC2626" }}>{addr || "住所未設定"}</td>
+                      {statusCol && <td style={{ padding: "3px 8px", color: "#6B7280" }}>{(row[statusCol] || "").trim()}</td>}
+                    </tr>
+                  );
+                })}</tbody>
+              </table>
+            </div>
+          )}
+
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <button onClick={doImport} disabled={!colMap.name || filteredRows.length === 0}
+              style={{ ...S.btn, background: (colMap.name && filteredRows.length > 0) ? "#2563EB" : "#D1D5DB", color: "#fff", opacity: (colMap.name && filteredRows.length > 0) ? 1 : 0.6 }}>
+              ✅ {filteredRows.length}件をインポート（名前＋住所のみ）
+            </button>
+            <button onClick={() => { setCsvData(null); setCsvPreview([]); setImportResult(null); setPasteText(""); setStatusCol(""); setStatusFilter("利用中"); }}
+              style={{ ...S.btn, background: "#F3F4F6", color: "#374151" }}>クリア</button>
+            {!colMap.name && <span style={{ fontSize: 11, color: "#DC2626" }}>※「利用者名」の列を設定してください</span>}
+          </div>
+          <div style={{ fontSize: 10, color: "#9CA3AF", marginTop: 6 }}>
+            ※ 訪問予定は「毎週月曜 09:30 訪看Ⅰ-3」がデフォルトで1枠設定されます。インポート後に利用者一覧から枠の追加・変更ができます。
+          </div>
+        </div>
+      )}
+
+      {/* Import Result */}
+      {importResult && (
+        <div style={{ padding: 14, background: importResult.imported > 0 ? "#F0FDF4" : "#FEF3C7", borderRadius: 10, border: `1px solid ${importResult.imported > 0 ? "#BBF7D0" : "#FDE68A"}`, marginBottom: 14 }}>
+          <div style={{ fontSize: 14, fontWeight: 700, color: importResult.imported > 0 ? "#16A34A" : "#D97706" }}>
+            {importResult.imported > 0 ? "✅" : "⚠️"} インポート完了
+          </div>
+          <div style={{ fontSize: 12, color: "#374151", marginTop: 4 }}>
+            全{importResult.total}件中 {importResult.imported}件の利用者名・住所を登録しました。
+            {importResult.statusSkipped > 0 && <span style={{ color: "#6B7280" }}>（状態フィルタで{importResult.statusSkipped}件除外）</span>}
+            {importResult.skipped > 0 && <span style={{ color: "#D97706" }}>（{importResult.skipped}件は重複または空のためスキップ）</span>}
+          </div>
+          <div style={{ fontSize: 11, color: "#6B7280", marginTop: 4 }}>
+            → 「👤 利用者」タブで訪問予定枠（種別・曜日・週・時間）を個別に設定してください
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ========== MAIN APP ========== */
+function App() {
+  const [view, setView] = useState("calendar");
+  const [staff, setStaff] = useState(SAMPLE_STAFF);
+  const [patients, setPatients] = useState(SAMPLE_PATIENTS);
+  const [year, setYear] = useState(2026);
+  const [month, setMonth] = useState(2);
+  const [selectedDate, setSelectedDate] = useState(null);
+  const [shifts, setShifts] = useState({});
+  const [sortAsc, setSortAsc] = useState(true);
+  const [editPatient, setEditPatient] = useState(null);
+  const [showAddPatient, setShowAddPatient] = useState(false);
+  const [editStaff, setEditStaff] = useState(null);
+  const [showAddStaff, setShowAddStaff] = useState(false);
+  const [nextPId, setNextPId] = useState(9);
+  const [nextSId, setNextSId] = useState(5);
+
+  /* Google Maps / Station settings */
+  const [apiKey, setApiKey] = useState("");
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [station, setStation] = useState(STATION_POS);
+  const [stationInput, setStationInput] = useState(STATION_POS.address);
+  const [travelCache, setTravelCache] = useState({});
+  const [gmapStatus, setGmapStatus] = useState(""); // "", "loading", "ready", "error"
+  const [travelFetchStatus, setTravelFetchStatus] = useState("");
+  const [pmStartModes, setPmStartModes] = useState({}); // { [staffId]: "lastVisit" | "station" }
+  const [manualOverrides, setManualOverrides] = useState({}); // key: `${dateStr}_${staffId}_${visitIndex}` -> scheduledStart
+  const [crossStaffMoves, setCrossStaffMoves] = useState([]); // [{ fromStaff, visitIdx, toStaff, newStart }]
+
+  const schedule = useMemo(() => generateSchedule(patients, year, month), [patients, year, month]);
+
+  const handlePrev = () => { if (month === 0) { setYear(year - 1); setMonth(11); } else setMonth(month - 1); };
+  const handleNext = () => { if (month === 11) { setYear(year + 1); setMonth(0); } else setMonth(month + 1); };
+
+  const handleSavePatient = (f) => {
+    if (editPatient) { setPatients(patients.map(p => p.id === editPatient.id ? { ...f, id: editPatient.id } : p)); setEditPatient(null); }
+    else { setPatients([...patients, { ...f, id: nextPId }]); setNextPId(nextPId + 1); setShowAddPatient(false); }
+  };
+  const handleSaveStaff = (f) => {
+    if (editStaff) { setStaff(staff.map(s => s.id === editStaff.id ? { ...f, id: editStaff.id } : s)); setEditStaff(null); }
+    else { setStaff([...staff, { ...f, id: nextSId }]); setNextSId(nextSId + 1); setShowAddStaff(false); }
+  };
+
+  const sortedPatients = useMemo(() => { const sorted = sortByKana(patients); return sortAsc ? sorted : sorted.reverse(); }, [patients, sortAsc]);
+
+  const scheduledData = useMemo(() => {
+    if (!selectedDate) return {};
+    const base = scheduleDay(schedule[selectedDate] || [], selectedDate, shifts, staff, travelCache, pmStartModes);
+    // Deep clone for mutation
+    const overridden = {};
+    Object.entries(base).forEach(([sid, data]) => {
+      if (sid === "_unassigned") return; // skip special key
+      overridden[sid] = { ...data, visits: data.visits.map(v => ({ ...v })), unscheduled: (data.unscheduled || []).map(v => ({ ...v })) };
+    });
+    // Preserve unassigned visits (staff unavailable)
+    overridden._unassigned = (base._unassigned || []).map(v => ({ ...v }));
+    // Apply cross-staff moves
+    crossStaffMoves.forEach(({ fromStaff, visitIdx, toStaff, newStart }) => {
+      const fromData = overridden[fromStaff];
+      const toData = overridden[toStaff];
+      if (!fromData || !toData || !fromData.visits[visitIdx]) return;
+      const visit = fromData.visits.splice(visitIdx, 1)[0];
+      visit.scheduledStart = newStart;
+      visit.scheduledEnd = newStart + visit.duration;
+      visit.staffId = toStaff;
+      toData.visits.push(visit);
+    });
+    // Apply manual time overrides
+    Object.entries(overridden).forEach(([sid, data]) => {
+      if (sid === "_unassigned") return;
+      if (data.shift === "off" || data.visits.length === 0) return;
+      data.visits = data.visits.map((v, i) => {
+        const key = `${selectedDate}_${sid}_${i}`;
+        if (manualOverrides[key] !== undefined) {
+          const ns = manualOverrides[key];
+          return { ...v, scheduledStart: ns, scheduledEnd: ns + v.duration };
+        }
+        return v;
+      });
+      // Re-sort by start time
+      data.visits.sort((a, b) => a.scheduledStart - b.scheduledStart);
+    });
+    return overridden;
+  }, [selectedDate, schedule, shifts, staff, travelCache, pmStartModes, manualOverrides, crossStaffMoves]);
+
+  /* Google Maps API key activation */
+  const activateApiKey = useCallback(async () => {
+    if (!apiKeyInput.trim()) return;
+    setGmapStatus("loading");
+    try {
+      await loadGmaps(apiKeyInput.trim());
+      setApiKey(apiKeyInput.trim());
+      setGmapStatus("ready");
+    } catch (e) {
+      setGmapStatus("error");
+    }
+  }, [apiKeyInput]);
+
+  /* Fetch travel times for the selected date using Google Maps Distance Matrix */
+  const fetchDayTravelTimes = useCallback(async () => {
+    if (!apiKey || !selectedDate) return;
+    const dayVisits = schedule[selectedDate] || [];
+    if (dayVisits.length === 0) return;
+
+    setTravelFetchStatus("取得中...");
+    try {
+      const allPoints = [station, ...dayVisits];
+      // Batch: origins[i] -> destinations[i+1]
+      const origins = allPoints.slice(0, -1);
+      const destinations = allPoints.slice(1);
+
+      // Distance Matrix supports max 25 origins x 25 destinations
+      // We'll do pairwise: each origin to each destination
+      const resp = await fetchTravelTimes(apiKey, origins, destinations);
+      const newCache = { ...travelCache };
+      resp.rows.forEach((row, oi) => {
+        row.elements.forEach((el, di) => {
+          if (el.status === "OK") {
+            const o = origins[oi];
+            const d = destinations[di];
+            const key = `${o.lat},${o.lng}->${d.lat},${d.lng}`;
+            newCache[key] = Math.ceil(el.duration.value / 60);
+          }
+        });
+      });
+      setTravelCache(newCache);
+      setTravelFetchStatus(`✅ ${Object.keys(newCache).length}件のルート取得済`);
+    } catch (e) {
+      setTravelFetchStatus("❌ 取得失敗: " + String(e));
+    }
+  }, [apiKey, selectedDate, schedule, station, travelCache]);
+
+  const sMap = {}; staff.forEach(s => { sMap[s.id] = s; });
+  const navBtn = (active) => ({ ...S.btn, background: active ? "#2563EB" : "#F3F4F6", color: active ? "#fff" : "#374151" });
+
+  return (
+    <div style={{ fontFamily: '-apple-system,BlinkMacSystemFont,"Hiragino Sans","Meiryo",sans-serif', maxWidth: 1100, margin: "0 auto", padding: 14, background: "#F9FAFB", minHeight: "100vh" }}>
+      {/* Header */}
+      <div style={{ background: "linear-gradient(135deg,#1E40AF 0%,#3B82F6 100%)", borderRadius: 12, padding: "18px 22px", marginBottom: 14, color: "#fff" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+          <div><h1 style={{ margin: 0, fontSize: 20, fontWeight: 800 }}>🏥 訪問看護スケジューラー</h1><p style={{ margin: "3px 0 0", fontSize: 12, opacity: 0.85 }}>Google Maps連携・最適ルート対応</p></div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, background: "rgba(255,255,255,0.15)", borderRadius: 8, padding: "5px 10px" }}>
+            <button onClick={handlePrev} style={{ background: "none", border: "none", color: "#fff", cursor: "pointer", fontSize: 16 }}>◀</button>
+            <span style={{ fontWeight: 700, fontSize: 15, minWidth: 110, textAlign: "center" }}>{year}年 {month + 1}月</span>
+            <button onClick={handleNext} style={{ background: "none", border: "none", color: "#fff", cursor: "pointer", fontSize: 16 }}>▶</button>
+          </div>
+        </div>
+      </div>
+
+      {/* Nav */}
+      <div style={{ display: "flex", gap: 6, marginBottom: 14, flexWrap: "wrap" }}>
+        {[["calendar", "📅 カレンダー"], ["daily", "🗓 日別ルート"], ["patients", "👤 利用者"], ["staff", "🩺 職員"], ["shifts", "📋 シフト"], ["integration", "🔗 連携"], ["settings", "⚙️ 設定"], ["stats", "📊 統計"]].map(([k, l]) =>
+          <button key={k} onClick={() => setView(k)} style={navBtn(view === k)}>{l}</button>
+        )}
+      </div>
+
+      <div style={{ background: "#fff", borderRadius: 12, padding: 18, boxShadow: "0 1px 3px rgba(0,0,0,0.08)" }}>
+
+        {/* CALENDAR */}
+        {view === "calendar" && <div>
+          <h2 style={{ margin: "0 0 14px", fontSize: 16, fontWeight: 700 }}>月間カレンダー</h2>
+          <CalendarView year={year} month={month} schedule={schedule} onSelectDate={ds => { setSelectedDate(ds); setView("daily"); }} />
+        </div>}
+
+        {/* DAILY ROUTE */}
+        {view === "daily" && <div>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 10, flexWrap: "wrap" }}>
+            <label style={{ fontSize: 12, fontWeight: 600 }}>日付:</label>
+            <input type="date" value={selectedDate || `${year}-${String(month + 1).padStart(2, "0")}-01`} onChange={e => { setSelectedDate(e.target.value); setManualOverrides({}); setCrossStaffMoves([]); }} style={{ padding: "5px 10px", border: "1px solid #D1D5DB", borderRadius: 8, fontSize: 13 }} />
+            <span style={{ marginLeft: 8 }}>
+              {apiKey ? (
+                <span style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11 }}>
+                  <span style={{ color: "#16A34A", fontWeight: 600 }}>✅ Google Maps連携中</span>
+                  <button onClick={fetchDayTravelTimes} style={{ ...S.btn, padding: "2px 8px", fontSize: 10, background: "#10B981", color: "#fff" }}>🔄 移動時間を取得</button>
+                  {travelFetchStatus && <span style={{ fontSize: 10 }}>{travelFetchStatus}</span>}
+                </span>
+              ) : (
+                <span style={{ fontSize: 11, color: "#F59E0B" }}>⚠️ 推定値（設定→Google Maps APIキーで実測値に）</span>
+              )}
+            </span>
+          </div>
+          {selectedDate ? (
+            <GanttView dateStr={selectedDate} scheduledData={scheduledData} staff={staff} station={station} apiKey={apiKey}
+              onMoveVisit={(staffId, visitIdx, newStart, newStaffId) => {
+                if (newStaffId !== undefined && newStaffId !== staffId) {
+                  // Cross-staff move: update schedule assignment
+                  setManualOverrides(prev => {
+                    const next = { ...prev };
+                    // Remove old override
+                    delete next[`${selectedDate}_${staffId}_${visitIdx}`];
+                    return next;
+                  });
+                  setCrossStaffMoves(prev => [...prev, { fromStaff: staffId, visitIdx, toStaff: newStaffId, newStart }]);
+                } else {
+                  const key = `${selectedDate}_${staffId}_${visitIdx}`;
+                  setManualOverrides(prev => ({ ...prev, [key]: newStart }));
+                }
+              }}
+              onResetOverrides={() => { setManualOverrides({}); setCrossStaffMoves([]); }}
+              hasOverrides={Object.keys(manualOverrides).length > 0 || crossStaffMoves.length > 0}
+              pmStartModes={pmStartModes}
+              onChangePmMode={(sid, mode) => setPmStartModes(prev => ({ ...prev, [sid]: mode }))}
+            />
+          ) : (
+            <div style={{ textAlign: "center", padding: 40, color: "#9CA3AF" }}><div style={{ fontSize: 36 }}>📅</div><div>日付を選択してください</div></div>
+          )}
+        </div>}
+
+        {/* PATIENTS */}
+        {view === "patients" && <div>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, flexWrap: "wrap", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>利用者一覧（{patients.length}名）</h2>
+              <button onClick={() => setSortAsc(!sortAsc)} style={{ ...S.btn, padding: "4px 10px", background: "#F3F4F6", fontSize: 11 }}>{sortAsc ? "あ→ん ▼" : "ん→あ ▲"} 名前順</button>
+            </div>
+            <button onClick={() => setShowAddPatient(true)} style={{ ...S.btn, background: "#2563EB", color: "#fff" }}>+ 利用者追加</button>
+          </div>
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+              <thead><tr style={{ background: "#F3F4F6" }}>{["利用者名", "住所", "訪問予定", "担当", "操作"].map(h => <th key={h} style={{ padding: "8px 10px", textAlign: "left", fontWeight: 700, fontSize: 11, color: "#6B7280", borderBottom: "2px solid #E5E7EB" }}>{h}</th>)}</tr></thead>
+              <tbody>{sortedPatients.map(p => {
+                const assignedStaff = p.assignedStaffId ? staff.find(s => s.id === p.assignedStaffId) : null;
+                const slots = p.visitSlots || [];
+                const primaryRole = getPatientPrimaryRole(p);
+                return (<tr key={p.id} style={{ borderBottom: "1px solid #F3F4F6", verticalAlign: "top" }}>
+                  <td style={{ padding: "8px 10px", fontWeight: 600 }}>{p.name}</td>
+                  <td style={{ padding: "8px 10px", color: "#6B7280", maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.address}</td>
+                  <td style={{ padding: "6px 8px" }}>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                      {slots.map(sl => {
+                        const vt = getVT(sl.visitType);
+                        const dowObj = DOW_LABELS.find(d => d.i === sl.dow);
+                        const wl = weeksLabel(sl.weeks);
+                        return (
+                          <span key={sl.id} style={{ display: "inline-flex", alignItems: "center", gap: 3, background: vt.role === "nurse" ? "#EFF6FF" : "#F5F3FF", border: vt.role === "nurse" ? "1px solid #BFDBFE" : "1px solid #DDD6FE", padding: "2px 6px", borderRadius: 6, fontSize: 10 }}>
+                            <strong style={{ color: sl.dow === 0 ? "#EF4444" : sl.dow === 6 ? "#3B82F6" : "#374151" }}>{wl} {dowObj ? dowObj.l : ""}</strong>
+                            <span style={{ color: "#6B7280" }}>{timeSlotLabel(sl)}</span>
+                            <span style={{ color: "#9CA3AF" }}>{sl.visitType}({vt.duration}分)</span>
+                          </span>
+                        );
+                      })}
+                      {slots.length === 0 && <span style={{ color: "#9CA3AF", fontSize: 11 }}>未設定</span>}
+                    </div>
+                  </td>
+                  <td style={{ padding: "8px 10px" }}>{assignedStaff ? <StaffTag s={assignedStaff} /> : <RoleTag role={primaryRole} />}</td>
+                  <td style={{ padding: "8px 10px" }}><div style={{ display: "flex", gap: 3 }}><button onClick={() => setEditPatient(p)} style={{ ...S.btn, padding: "3px 8px", background: "#F3F4F6", fontSize: 11 }}>編集</button><button onClick={() => setPatients(patients.filter(x => x.id !== p.id))} style={{ ...S.btn, padding: "3px 8px", background: "#FEE2E2", color: "#DC2626", fontSize: 11 }}>削除</button></div></td>
+                </tr>);
+              })}</tbody>
+            </table>
+          </div>
+        </div>}
+
+        {/* STAFF */}
+        {view === "staff" && <div>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+            <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>職員一覧（{staff.length}名）</h2>
+            <button onClick={() => setShowAddStaff(true)} style={{ ...S.btn, background: "#2563EB", color: "#fff" }}>+ 職員追加</button>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(280px,1fr))", gap: 10 }}>
+            {staff.map(s => (<div key={s.id} style={{ border: "1px solid #E5E7EB", borderRadius: 10, padding: 14, borderLeft: `4px solid ${s.color}` }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div><span style={{ fontWeight: 700, fontSize: 15 }}>{s.name}</span><span style={{ marginLeft: 8 }}><RoleTag role={s.role} /></span><span style={{ marginLeft: 4 }}><PositionTag position={s.position || "staff"} /></span></div>
+                <div style={{ display: "flex", gap: 3 }}><button onClick={() => setEditStaff(s)} style={{ ...S.btn, padding: "3px 8px", background: "#F3F4F6", fontSize: 11 }}>編集</button><button onClick={() => setStaff(staff.filter(x => x.id !== s.id))} style={{ ...S.btn, padding: "3px 8px", background: "#FEE2E2", color: "#DC2626", fontSize: 11 }}>削除</button></div>
+              </div>
+              <div style={{ fontSize: 12, color: "#6B7280", marginTop: 6 }}>対応種別: {s.role === "nurse" ? "訪看Ⅰ-2, Ⅰ-3, 医療看護30/45/60" : "訪看Ⅰ-5, 医療リハ"}</div>
+              <div style={{ fontSize: 12, color: "#6B7280", marginTop: 2 }}>1日の訪問上限: {(() => { const lim = getVisitLimits(s.role, s.position || "staff"); return `午前${lim.am}件＋午後${lim.pm}件＝最大${lim.am + lim.pm}件`; })()}</div>
+              <div style={{ fontSize: 12, color: "#9CA3AF", marginTop: 2 }}>担当可能利用者: {patients.filter(p => (p.visitSlots || []).some(sl => getVT(sl.visitType).role === s.role)).length}名</div>
+            </div>))}
+          </div>
+        </div>}
+
+        {/* SHIFTS */}
+        {view === "shifts" && <div>
+          <h2 style={{ margin: "0 0 14px", fontSize: 16, fontWeight: 700 }}>📋 勤務シフト — {year}年{month + 1}月</h2>
+          <ShiftEditor year={year} month={month} staff={staff} shifts={shifts} setShifts={setShifts} />
+        </div>}
+
+        {/* SETTINGS */}
+        {view === "settings" && <div>
+          <h2 style={{ margin: "0 0 18px", fontSize: 16, fontWeight: 700 }}>⚙️ 設定</h2>
+
+          {/* Station Address */}
+          <div style={{ marginBottom: 24, padding: 16, background: "#F9FAFB", borderRadius: 10, border: "1px solid #E5E7EB" }}>
+            <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 700 }}>🏥 ステーション（事業所）住所</h3>
+            <p style={{ fontSize: 12, color: "#6B7280", margin: "0 0 8px" }}>ルート計算の出発地点となる住所を設定します。</p>
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <input style={{ ...S.input, maxWidth: 400 }} value={stationInput} onChange={e => setStationInput(e.target.value)} placeholder="例: 東京都新宿区西新宿2-8-1" />
+              <button onClick={() => setStation({ ...station, address: stationInput })} style={{ ...S.btn, background: "#2563EB", color: "#fff", whiteSpace: "nowrap" }}>設定</button>
+            </div>
+            <div style={{ fontSize: 11, color: "#6B7280", marginTop: 6 }}>現在の設定: {station.address}</div>
+          </div>
+
+          {/* Google Maps API Key */}
+          <div style={{ padding: 16, background: "#F9FAFB", borderRadius: 10, border: "1px solid #E5E7EB" }}>
+            <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 700 }}>🗺️ Google Maps API 連携</h3>
+            <p style={{ fontSize: 12, color: "#6B7280", margin: "0 0 4px" }}>APIキーを設定すると、移動時間をGoogle Maps Distance Matrix APIから取得できます。</p>
+            <p style={{ fontSize: 12, color: "#6B7280", margin: "0 0 8px" }}>APIキーがなくても、各ルート区間の「Map確認」リンクからGoogle Mapsで移動時間を確認できます。</p>
+
+            <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
+              <input style={{ ...S.input, maxWidth: 400 }} value={apiKeyInput} onChange={e => setApiKeyInput(e.target.value)} placeholder="Google Maps APIキーを入力" type="password" />
+              <button onClick={activateApiKey} style={{ ...S.btn, background: "#10B981", color: "#fff", whiteSpace: "nowrap" }}>
+                {gmapStatus === "loading" ? "読込中..." : "有効化"}
+              </button>
+            </div>
+            {gmapStatus === "ready" && <div style={{ fontSize: 12, color: "#16A34A", fontWeight: 600 }}>✅ Google Maps API接続済み — 日別ルート画面で「移動時間を取得」ボタンをクリックして実測値を反映できます。</div>}
+            {gmapStatus === "error" && <div style={{ fontSize: 12, color: "#DC2626", fontWeight: 600 }}>❌ APIキーの読み込みに失敗しました。キーを確認してください。</div>}
+
+            <div style={{ marginTop: 12, padding: 12, background: "#fff", borderRadius: 8, border: "1px solid #E5E7EB" }}>
+              <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 6 }}>移動時間の仕組み</div>
+              <div style={{ fontSize: 12, color: "#6B7280", lineHeight: 1.8 }}>
+                <strong>APIキーなし（デフォルト）:</strong> 直線距離に基づく推定値で計算し、各区間に「Map確認」リンクを表示します。リンクからGoogle Mapsのルート検索画面を開いて、正確な所要時間を確認できます。<br />
+                <strong>APIキーあり:</strong> Google Maps Distance Matrix API を使って実際の道路に基づく移動時間を自動取得し、スケジュールに反映します。日別ルート画面の「🔄移動時間を取得」ボタンで取得できます。
+              </div>
+            </div>
+
+            <div style={{ marginTop: 12, padding: 12, background: "#FEF3C7", borderRadius: 8, border: "1px solid #FDE68A" }}>
+              <div style={{ fontSize: 12, fontWeight: 700, color: "#92400E", marginBottom: 4 }}>APIキーの取得方法</div>
+              <div style={{ fontSize: 11, color: "#92400E", lineHeight: 1.8 }}>
+                1. Google Cloud Console にアクセス<br />
+                2.「Maps JavaScript API」と「Distance Matrix API」を有効化<br />
+                3. APIキーを作成し、上の欄に貼り付け
+              </div>
+            </div>
+          </div>
+        </div>}
+
+        {/* INTEGRATION */}
+        {view === "integration" && (
+          <KaipokeIntegration patients={patients} setPatients={setPatients} staff={staff} nextPId={nextPId} setNextPId={setNextPId} />
+        )}
+
+        {/* STATS */}
+        {view === "stats" && <div>
+          <h2 style={{ margin: "0 0 14px", fontSize: 16, fontWeight: 700 }}>📊 月間統計 — {year}年{month + 1}月</h2>
+          <StatsPanel schedule={schedule} staff={staff} patients={patients} />
+        </div>}
+      </div>
+
+      {/* Modals */}
+      <Modal open={showAddPatient} onClose={() => setShowAddPatient(false)} title="利用者を追加"><PatientForm onSave={handleSavePatient} onCancel={() => setShowAddPatient(false)} staff={staff} /></Modal>
+      <Modal open={!!editPatient} onClose={() => setEditPatient(null)} title="利用者を編集">{editPatient && <PatientForm patient={editPatient} onSave={handleSavePatient} onCancel={() => setEditPatient(null)} staff={staff} />}</Modal>
+      <Modal open={showAddStaff} onClose={() => setShowAddStaff(false)} title="職員を追加"><StaffForm onSave={handleSaveStaff} onCancel={() => setShowAddStaff(false)} usedColors={staff.map(s => s.color)} /></Modal>
+      <Modal open={!!editStaff} onClose={() => setEditStaff(null)} title="職員を編集">{editStaff && <StaffForm staff={editStaff} onSave={handleSaveStaff} onCancel={() => setEditStaff(null)} usedColors={staff.map(s => s.color)} />}</Modal>
+    </div>
+  );
+}
+
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
